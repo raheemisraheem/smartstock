@@ -46,7 +46,7 @@ server/  Express REST API and Mongoose data services
 MongoDB  Tenant-scoped application data
 ```
 
-The browser sends API requests to the configured API base URL. The Express API authenticates requests and derives the active organization from verified membership context. Database queries and stock operations are scoped to that organization. StockLevel contains current balances; StockLog stores historical changes and is not exposed through update/delete endpoints.
+The browser sends API requests to the same-origin `/api` path. Vercel routes `/api/*` to one Node.js Function running the Express application and serves the React/Vite build as static assets. The Express API authenticates requests and derives the active organization from verified membership context. Database queries and stock operations are scoped to that organization. StockLevel contains current balances; StockLog stores historical changes and is not exposed through update/delete endpoints.
 
 ## Database overview
 
@@ -72,7 +72,7 @@ Set-Location 'C:\path\to\SmartStock\client'
 npm install
 ```
 
-Create local environment files from the safe templates without overwriting existing files, then fill them with local values:
+Create local environment files from the templates without overwriting existing files, then fill in local values:
 
 ```powershell
 Set-Location 'C:\path\to\SmartStock\server'
@@ -88,15 +88,17 @@ Configure these variables; never commit populated environment files:
 
 | Application | Variable | Purpose |
 | --- | --- | --- |
-| Server | `PORT` | HTTP port; Render supplies this in production |
-| Server | `NODE_ENV` | `development` locally, `production` on Render |
-| Server | `MONGODB_URI` | MongoDB connection string |
-| Server | `CLIENT_URL` | Required exact browser application origin allowed by the API |
-| Server | `JWT_ACCESS_SECRET` | Private signing secret for access tokens |
-| Server | `JWT_REFRESH_SECRET` | Private signing secret for refresh tokens |
-| Client | `VITE_API_BASE_URL` | Required API origin and `/api` path, set for each environment |
+| Server | `PORT` | Local HTTP port; Vercel Functions do not use a listening port |
+| Server | `NODE_ENV` | `development` locally; set by Vercel for deployments |
+| Server | `MONGODB_URI` | MongoDB Atlas connection string; set in Vercel |
+| Server | `CLIENT_URL` | Exact app origin used for CORS and refresh/logout Origin checks |
+| Server | `VERCEL_URL` | Vercel system variable; Preview fallback when `CLIENT_URL` is unset |
+| Server | `JWT_ACCESS_SECRET` | Private signing secret; set in Vercel |
+| Server | `JWT_REFRESH_SECRET` | Separate private signing secret; set in Vercel |
+| Client | `VITE_API_BASE_URL` | `/api` for same-origin frontend/API requests |
+| Client | `API_PROXY_TARGET` | Local Vite proxy target only; defaults to `http://127.0.0.1:5000` |
 
-Use distinct, randomly generated JWT secrets in production and store them only in the hosting provider's secret environment settings. `VITE_API_BASE_URL` is public browser configuration; it must not contain credentials. The client refuses to start without this value, and the API refuses to start without `CLIENT_URL`.
+Use distinct, randomly generated JWT secrets in production and store them only in Vercel environment settings. `VITE_API_BASE_URL` is public browser configuration and must not contain credentials. The app uses `/api` in Vercel and locally; Vite proxies local `/api` calls to the Express development server. Production requires `CLIENT_URL`; Preview deployments can derive it from Vercel's `VERCEL_URL` if no explicit `CLIENT_URL` is set. If using a Preview alias rather than the canonical deployment URL, set `CLIENT_URL` to that exact alias origin.
 
 Start the API and frontend in separate terminals:
 
@@ -104,6 +106,8 @@ Start the API and frontend in separate terminals:
 Set-Location 'C:\path\to\SmartStock\server'
 npm run dev
 ```
+
+Vite's `/api` proxy keeps the browser on its own origin while forwarding requests to the local Express server.
 
 ```powershell
 Set-Location 'C:\path\to\SmartStock\client'
@@ -145,30 +149,35 @@ No test or build result should be inferred from this documentation; run the comm
 
 ## Deployment preparation
 
-Deployment configuration is provided, but the application has not been deployed.
+Deployment configuration is prepared but has not been deployed.
 
-### Vercel frontend
+### Single-project Vercel deployment
 
-1. Import the repository and set the Vercel project root directory to `client`.
-2. Use `npm install` as the install command, `npm run build` as the build command, and `dist` as the output directory.
-3. Configure `VITE_API_BASE_URL` to the backend API origin ending in `/api`.
-4. `client/vercel.json` rewrites browser routes to the SPA entry point.
+1. Import the repository and set the Vercel project root directory to the repository root, not `client` or `server`.
+2. Set the Framework Preset to **Other** and the Functions runtime to **Node.js 24.x**. The root `vercel.json` configures installation, frontend build, static output, the API function, and request rewrites.
+3. Keep the configured commands: `npm ci --prefix server && npm ci --prefix client` for installation, `npm run build --prefix client` for build, and `client/dist` for output.
+4. Vercel discovers `api/index.js` as a Node.js Function. `/api` and `/api/*` rewrites are listed before the SPA fallback; the function restores the original API path before dispatching to Express.
+5. Set the Environment Variables below for Production, Preview, and Development as appropriate. Do not set `VITE_API_BASE_URL` to a separate backend host; use `/api`.
+6. Configure MongoDB Atlas network access for Vercel's outbound connections. Vercel egress addresses may not be fixed on all plans; use the narrowest network access option supported by the selected Vercel plan and Atlas configuration.
+7. Keep the Vercel Function in a region near the Atlas cluster. No region is hard-coded because the Atlas region is deployment-specific.
 
-### Render backend
+Required Vercel environment variables:
 
-1. Create a Render Blueprint from the root `render.yaml`, or create a Node web service with `server` as its root directory.
-2. Use `npm install` for build and `npm start` for start.
-3. Set `MONGODB_URI`, `CLIENT_URL`, `JWT_ACCESS_SECRET`, and `JWT_REFRESH_SECRET` in Render's environment settings. Set `NODE_ENV=production`; Render provides `PORT`.
-4. Configure the Render health check to `/api/health`.
-5. Restrict MongoDB network access and database privileges to the application's needs.
+| Variable | Production | Preview / Development |
+| --- | --- | --- |
+| `MONGODB_URI` | Production Atlas database URI | Prefer a separate non-production database URI |
+| `JWT_ACCESS_SECRET` | Unique random secret, at least 32 bytes | Separate non-production value |
+| `JWT_REFRESH_SECRET` | Different unique random secret, at least 32 bytes | Separate non-production value |
+| `CLIENT_URL` | Exact HTTPS production origin | Exact preview origin, or allow the `VERCEL_URL` fallback |
+| `VITE_API_BASE_URL` | `/api` | `/api` |
 
-### Browser cookie compatibility
+`NODE_ENV`, `VERCEL_ENV`, and `VERCEL_URL` are supplied by Vercel. `PORT` is only used by local Express development. The client and API share one origin, so refresh cookies remain host-only and do not depend on third-party-cookie exceptions. Cookies remain `HttpOnly`, `Secure` in production, `SameSite=Lax`, and scoped to `/api/auth`; refresh/logout also require the exact configured Origin.
 
-The default Vercel and Render hostnames are on different sites. Browser restrictions on third-party cookies can prevent a refresh cookie from being stored or sent, even when cross-origin credentials are enabled.
+The database connector caches one connection promise per warm function process, reuses the established Mongoose connection, and caps each instance's pool. Vercel may still create multiple function instances, each with its own pool; Atlas connection capacity must account for instance scaling.
 
-For production, use a custom domain with frontend and API on sibling subdomains of the same registrable domain (for example, `app.example.com` and `api.example.com`). Configure `CLIENT_URL` to the exact HTTPS frontend origin and `VITE_API_BASE_URL` to the API origin. The refresh cookie is secure, host-only, `SameSite=Lax`, and scoped to `/api/auth`; sibling subdomains are same-site, avoiding third-party-cookie dependence. Cookie-based refresh and logout requests also require an exact `Origin` match to `CLIENT_URL`. Do not copy the example domains literally. With unrelated provider hostnames, the current `SameSite=Lax` cookie will not support cross-site fetches reliably. Do not change it to `SameSite=None` without re-evaluating and testing CSRF protections; browsers may still block third-party cookies.
+### Serverless rate-limit limitation
 
-The API trusts one reverse-proxy hop in production for client IP handling by rate limits. This assumes the hosting platform terminates and sanitizes forwarded headers before forwarding requests.
+The current `express-rate-limit` memory store is per process. On Vercel, instances do not share counters, and cold starts or scaling can reset or multiply the effective 10/minute auth and 300/minute global limits. These limits are useful as per-instance friction, not a deployment-wide abuse-control guarantee. No external/shared store or paid service has been added. Revisit this before relying on rate limits for brute-force or denial-of-service protection.
 
 ## Dependency review
 
@@ -191,7 +200,7 @@ Review audit output and test deliberate dependency updates. Do not use `npm audi
 From the project root, check ignored environment files and inspect pending changes without printing environment-file contents:
 
 ```powershell
-git check-ignore -v server/.env client/.env
+git check-ignore -v server\.env client\.env
 git status --short
 git diff --check
 git diff --name-only

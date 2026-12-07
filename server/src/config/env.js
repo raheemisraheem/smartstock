@@ -8,9 +8,13 @@ if (process.env.NODE_ENV !== "test") {
 export function getConfig() {
   const accessSecret = process.env.JWT_ACCESS_SECRET;
   const refreshSecret = process.env.JWT_REFRESH_SECRET;
-  const configuredClientUrl = process.env.CLIENT_URL;
+  const configuredClientUrl =
+    process.env.CLIENT_URL ||
+    (process.env.VERCEL_ENV === "preview" && process.env.VERCEL_URL
+      ? `https://${process.env.VERCEL_URL}`
+      : undefined);
   if (!configuredClientUrl) {
-    throw new Error("CLIENT_URL is required");
+    throw new Error("CLIENT_URL is required outside Vercel Preview deployments");
   }
   let clientUrl;
   try {
