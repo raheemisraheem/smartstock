@@ -1,0 +1,54 @@
+# SmartStock API
+
+## Setup
+
+Use Node.js 20 or newer. From this directory, install dependencies with `npm install`.
+Configure the existing `.env` file manually; do not replace it. The required settings are
+`MONGODB_URI`, `JWT_ACCESS_SECRET`, and `JWT_REFRESH_SECRET`. The two JWT secrets must be
+different and at least 32 random bytes each. `PORT`, `CLIENT_URL`, and `NODE_ENV` are
+optional (`5000`, `http://localhost:5173`, and development mode are the defaults).
+
+Generate each signing secret independently with:
+
+```powershell
+node -e "console.log(require('node:crypto').randomBytes(48).toString('base64url'))"
+```
+
+The test suite starts an isolated, in-memory MongoDB replica set; it does not connect to
+the application database. The test environment skips dotenv file loading and uses its
+own generated database URI.
+
+## Authentication
+
+Successful registration and login return an access JWT in the JSON body and set an
+HttpOnly refresh-token cookie. Keep the access token in application memory and send it as
+`Authorization: Bearer <accessToken>`; do not persist it in localStorage. Refresh requests
+use the cookie automatically. In production the cookie is `Secure`; in development it
+is not, to support local HTTP development. The cookie is `SameSite=Lax` and scoped to
+`/api/auth`.
+
+| Method | Path | Purpose |
+| --- | --- | --- |
+| `POST` | `/api/auth/register` | Create the user, Free-plan organization, owner membership, default location, and session atomically. Body: `{ "shopName", "name", "email", "password" }`. |
+| `POST` | `/api/auth/login` | Sign in. Body: `{ "email", "password", "orgId?" }`. If a user has several organizations and no last-active organization, returns `409 ORGANIZATION_SELECTION_REQUIRED` with choices. |
+| `POST` | `/api/auth/refresh` | Rotate the refresh token from the HttpOnly cookie. Reuse of a revoked token invalidates its token family. |
+| `POST` | `/api/auth/logout` | Revoke the refresh token and clear its cookie. |
+| `POST` | `/api/auth/switch-org` | Switch to an active membership. Requires a bearer access token. Body: `{ "orgId" }`. Returns a new access token and refresh cookie. |
+| `GET` | `/api/auth/me` | Return the authenticated user and organization memberships. Requires a bearer access token. |
+| `GET` | `/api/organizations/:orgId` | Read organization plan/name details. Requires active membership, matching authenticated tenant, and owner or manager role. A different tenant ID returns `404`. |
+| `GET` | `/api/health` | Report API and MongoDB connection status. |
+
+Validation errors return `400`; invalid credentials and invalid/expired tokens return
+`401`; suspended or removed membership returns `403`. API errors use
+`{ "error": { "code": "...", "message": "..." } }`.
+
+## Run
+
+```powershell
+npm run dev
+npm start
+npm test
+```
+
+`npm run dev` uses nodemon; `npm start` starts the API directly. Transactions require a
+MongoDB replica set, as provided by MongoDB Atlas and the isolated test replica set.
