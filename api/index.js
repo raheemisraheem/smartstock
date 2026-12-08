@@ -11,16 +11,28 @@ const app = createApp();
 
 export default async function handler(req, res) {
   const before = captureQueryDebugSnapshot(req);
-  let restoreSucceeded = false;
+  let routingResult = "invalid_metadata";
   try {
-    restoreSucceeded = restoreApiPath(req);
+    routingResult = restoreApiPath(req);
   } catch {
-    restoreSucceeded = false;
+    routingResult = "invalid_metadata";
   }
   const after = captureQueryDebugSnapshot(req);
-  attachQueryDebugContext(req, { before, after, restoreSucceeded });
-  if (!restoreSucceeded) {
-    logQueryRestoreFailure(before, after);
+  const restoreSucceeded = routingResult === "restored";
+  attachQueryDebugContext(req, {
+    before,
+    after,
+    restoreSucceeded,
+    routingResult,
+  });
+  if (routingResult === "invalid_metadata") {
+    logQueryRestoreFailure(before, after, routingResult);
+    return res.status(400).json({
+      error: {
+        code: "INVALID_ROUTING_METADATA",
+        message: "Request routing metadata is invalid",
+      },
+    });
   }
 
   try {

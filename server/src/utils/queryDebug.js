@@ -202,15 +202,16 @@ export function logQueryValidationFailure(req, schema, parsedQuery, issues) {
   }
 }
 
-export function logQueryRestoreFailure(before, after) {
+export function logQueryRestoreFailure(before, after, routingResult) {
   try {
-    if (!before || before.pathname !== "/api/index") return;
+    if (!before || !before.pathname.startsWith("/api/")) return;
     logSafely({
       pathnameBeforeRestore: before.pathname,
       pathnameAfterRestore: after?.pathname || "<unavailable>",
       queryNamesBeforeRestore: before.queryNames,
       queryNamesAfterRestore: after?.queryNames || [],
       restoreSucceeded: false,
+      routingResult: safeName(routingResult || "invalid_metadata"),
       duplicateInternalRoutingParameterBefore:
         before.internalPathParameterCount > 1,
       duplicateInternalRoutingParameterAfter:
