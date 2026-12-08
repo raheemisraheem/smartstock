@@ -132,6 +132,14 @@ test("Vercel API path restoration rejects duplicate internal path parameters", (
   assert.equal(req.url.includes("__smartstock_api_path"), true);
 });
 
+test("the exact /api rewrite preserves query data without a wildcard parameter", () => {
+  const req = {
+    url: "/api?__smartstock_api_path=%2Fapi&search=",
+  };
+  assert.equal(restoreApiPath(req), "restored");
+  assert.equal(req.url, "/api?search=");
+});
+
 test("nested Vercel routes restore only consistent routing metadata", async () => {
   const app = express();
   app.use(handleRewrite);
@@ -161,6 +169,9 @@ test("conflicting routing metadata is rejected without changing the route", asyn
     "/api/products?__smartstock_api_path=%2Fapi%2Fproducts&path=inventory",
     "/api/products?__smartstock_api_path=%2Fapi%2Fproducts&path=products&path=products",
     "/api/products?__smartstock_api_path=%2Fapi%2Fproducts&__smartstock_api_path=%2Fapi%2Fproducts&path=products",
+    "/api/index?__smartstock_api_path=%2Fapi%2Fproducts&path=products",
+    "/api/products?__smartstock_api_path=%2Fapi%2Fproducts",
+    "/api/products?__smartstock_api_path=https%3A%2F%2Fexample.invalid%2Fapi%2Fproducts&path=products",
   ];
   const app = express();
   app.use(handleRewrite);
@@ -172,6 +183,15 @@ test("conflicting routing metadata is rejected without changing the route", asyn
     assert.equal(routingRequest.url, url);
     await request(app).get(url).expect(400, { error: "INVALID_ROUTING_METADATA" });
   }
+});
+
+test("direct /api/index requests cannot select another API route with query metadata", () => {
+  const req = {
+    url: "/api/index?__smartstock_api_path=%2Fapi%2Fproducts&path=products",
+  };
+  const originalUrl = req.url;
+  assert.equal(restoreApiPath(req), "invalid_metadata");
+  assert.equal(req.url, originalUrl);
 });
 
 test("ordinary path query parameters are not treated as Vercel metadata", async () => {
@@ -189,33 +209,3 @@ test("ordinary path query parameters are not treated as Vercel metadata", async 
     .expect(400);
 });
 
-test("query validation diagnostics report field metadata without logging values", async () => {
-  const app = express();
-  const router = express.Router();
-  router.get("/products", validateQuery(productListQuerySchema), (req, res) => {
-    res.json(req.validatedQuery);
-  });
-  app.use("/api", router);
-  app.use((error, req, res, next) => {
-    res.status(error.status || 500).json({ error: error.code });
-  });
-
-  const sensitiveValue = "must-never-appear-in-logs";
-  const originalWarn = console.warn;
-  const logArguments = [];
-  console.warn = (...args) => logArguments.push(args.join(" "));
-
-  try {
-    await request(app)
-      .get(`/api/products?page=invalid&privateField=${sensitiveValue}`)
-      .expect(400);
-  } finally {
-    console.warn = originalWarn;
-  }
-
-  const output = logArguments.join("\n");
-  assert.match(output, /\[SmartStock Query Debug\]/);
-  assert.match(output, /privateField/);
-  assert.match(output, /invalid_type|invalid_value|unrecognized_keys/);
-  assert.doesNotMatch(output, new RegExp(sensitiveValue));
-});

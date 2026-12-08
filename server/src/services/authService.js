@@ -242,10 +242,25 @@ export async function rotateRefreshToken(rawToken) {
 
 export async function logout(rawToken) {
   if (!rawToken) return;
-  await RefreshToken.updateOne(
-    { tokenHash: hashRefreshToken(rawToken), revokedAt: null },
-    { $set: { revokedAt: new Date() } }
-  );
+  const session = await mongoose.startSession();
+  try {
+    await session.withTransaction(async () => {
+      const token = await RefreshToken.findOne({
+        tokenHash: hashRefreshToken(rawToken),
+      })
+        .select("familyId")
+        .session(session);
+      if (!token) return;
+
+      await RefreshToken.updateMany(
+        { familyId: token.familyId, revokedAt: null },
+        { $set: { revokedAt: new Date() } },
+        { session }
+      );
+    });
+  } finally {
+    await session.endSession();
+  }
 }
 
 export async function switchOrganization(userId, currentOrgId, orgId, currentRefreshToken) {

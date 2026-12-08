@@ -175,9 +175,16 @@ Required Vercel environment variables:
 
 The database connector caches one connection promise per warm function process, reuses the established Mongoose connection, and caps each instance's pool. Vercel may still create multiple function instances, each with its own pool; Atlas connection capacity must account for instance scaling.
 
-### Serverless rate-limit limitation
+### Serverless rate limiting
 
-The current `express-rate-limit` memory store is per process. On Vercel, instances do not share counters, and cold starts or scaling can reset or multiply the effective 10/minute auth and 300/minute global limits. These limits are useful as per-instance friction, not a deployment-wide abuse-control guarantee. No external/shared store or paid service has been added. Revisit this before relying on rate limits for brute-force or denial-of-service protection.
+The global (300/minute) and authentication (10/minute) Express limits use an
+atomic MongoDB-backed store, so counters are shared across Vercel function
+instances. Counter identifiers are hashed, and MongoDB TTL indexes expire old
+windows. Rate limiting depends on Atlas availability and adds a database write
+to each limited request; it is defense-in-depth, not a replacement for platform
+firewall controls or broader denial-of-service protection. The public health
+route bypasses the global limiter so it remains observable during database
+outages.
 
 ## Dependency review
 

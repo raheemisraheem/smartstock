@@ -32,7 +32,7 @@ is not, to support local HTTP development. The cookie is `SameSite=Lax` and scop
 | `POST` | `/api/auth/register` | Create the user, Free-plan organization, owner membership, default location, and session atomically. Body: `{ "shopName", "name", "email", "password" }`. |
 | `POST` | `/api/auth/login` | Sign in. Body: `{ "email", "password", "orgId?" }`. If a user has several organizations and no last-active organization, returns `409 ORGANIZATION_SELECTION_REQUIRED` with choices. |
 | `POST` | `/api/auth/refresh` | Rotate the refresh token from the HttpOnly cookie. Reuse of a revoked token invalidates its token family. |
-| `POST` | `/api/auth/logout` | Revoke the refresh token and clear its cookie. |
+| `POST` | `/api/auth/logout` | Revoke every active refresh token in the presented token family and clear its cookie. Other login sessions remain active. |
 | `POST` | `/api/auth/switch-org` | Switch to an active membership. Requires a bearer access token. Body: `{ "orgId" }`. Returns a new access token and refresh cookie. |
 | `GET` | `/api/auth/me` | Return the authenticated user and organization memberships. Requires a bearer access token. |
 | `GET` | `/api/organizations/:orgId` | Read organization plan/name details. Requires active membership, matching authenticated tenant, and owner or manager role. A different tenant ID returns `404`. |

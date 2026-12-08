@@ -4,6 +4,7 @@ import jwt from "jsonwebtoken";
 import mongoose from "mongoose";
 import { MongoMemoryReplSet } from "mongodb-memory-server";
 import request from "supertest";
+import { hashRefreshToken } from "../src/utils/tokens.js";
 
 process.env.NODE_ENV = "test";
 process.env.JWT_ACCESS_SECRET = "test-access-secret-with-at-least-32-bytes";
@@ -18,6 +19,7 @@ let Organization;
 let Membership;
 let Location;
 let RefreshToken;
+let RateLimitBucket;
 
 before(async () => {
   replSet = await MongoMemoryReplSet.create({
@@ -31,6 +33,7 @@ before(async () => {
   ({ default: Membership } = await import("../src/models/Membership.js"));
   ({ default: Location } = await import("../src/models/Location.js"));
   ({ default: RefreshToken } = await import("../src/models/RefreshToken.js"));
+  ({ default: RateLimitBucket } = await import("../src/models/RateLimitBucket.js"));
 
   await mongoose.connect(process.env.MONGODB_URI);
   await Promise.all([
@@ -39,6 +42,7 @@ before(async () => {
     Membership.init(),
     Location.init(),
     RefreshToken.init(),
+    RateLimitBucket.init(),
   ]);
   app = createApplication();
 });
@@ -50,6 +54,7 @@ beforeEach(async () => {
     Membership.deleteMany({}),
     Location.deleteMany({}),
     RefreshToken.deleteMany({}),
+    RateLimitBucket.deleteMany({}),
   ]);
 });
 
@@ -217,6 +222,71 @@ test("refresh and logout reject missing or untrusted browser origins", async () 
     .set("Origin", process.env.CLIENT_URL)
     .expect(204);
   assert.ok((await RefreshToken.findOne({})).revokedAt);
+});
+
+test("logout revokes the presented refresh-token family but preserves other sessions", async () => {
+  const registered = await request(app).post("/api/auth/register").send(registration);
+  const registeredToken = await RefreshToken.findOne({}).select("+tokenHash");
+  await request(app)
+    .post("/api/auth/login")
+    .send({ email: registration.email, password: registration.password })
+    .expect(200);
+  const loggedInToken = await RefreshToken.findOne({
+    _id: { $ne: registeredToken._id },
+  }).select("+tokenHash");
+  assert.notEqual(registeredToken.familyId, loggedInToken.familyId);
+
+  await RefreshToken.create({
+    userId: registeredToken.userId,
+    orgId: registeredToken.orgId,
+    tokenHash: hashRefreshToken("test-family-sibling"),
+    familyId: registeredToken.familyId,
+    expiresAt: new Date(Date.now() + 60_000),
+  });
+
+  await request(app)
+    .post("/api/auth/logout")
+    .set("Origin", process.env.CLIENT_URL)
+    .set("Cookie", refreshCookie(registered))
+    .expect(204);
+
+  const records = await RefreshToken.find({}).select("+tokenHash");
+  const registeredFamilyRecords = records.filter(
+    (record) => record.familyId === registeredToken.familyId
+  );
+  const otherSession = records.find(
+    (record) => record.familyId === loggedInToken.familyId
+  );
+  assert.equal(registeredFamilyRecords.length, 2);
+  assert.ok(registeredFamilyRecords.every((record) => record.revokedAt));
+  assert.equal(otherSession.revokedAt, null);
+});
+
+test("Mongo rate-limit stores share atomic counters across instances", async () => {
+  const { MongoRateLimitStore } = await import("../src/utils/MongoRateLimitStore.js");
+  const firstStore = new MongoRateLimitStore("shared-test");
+  const secondStore = new MongoRateLimitStore("shared-test");
+  const isolatedStore = new MongoRateLimitStore("isolated-test");
+  for (const store of [firstStore, secondStore, isolatedStore]) {
+    store.init({ windowMs: 60_000 });
+  }
+
+  const counts = await Promise.all(
+    Array.from({ length: 20 }, (_, index) =>
+      (index % 2 === 0 ? firstStore : secondStore).increment("test-client")
+    )
+  );
+  assert.deepEqual(
+    counts.map((count) => count.totalHits).sort((left, right) => left - right),
+    Array.from({ length: 20 }, (_, index) => index + 1)
+  );
+  assert.equal((await firstStore.get("test-client")).totalHits, 20);
+  assert.equal((await isolatedStore.increment("test-client")).totalHits, 1);
+  assert.equal(await RateLimitBucket.countDocuments({ namespace: "shared-test" }), 1);
+
+  await secondStore.resetKey("test-client");
+  assert.equal(await firstStore.get("test-client"), undefined);
+  await isolatedStore.resetAll();
 });
 
 test("organization switching requires a valid unexpired refresh token", async () => {

@@ -1,5 +1,4 @@
 import { AppError } from "../utils/AppError.js";
-import { logQueryValidationFailure } from "../utils/queryDebug.js";
 
 function getQueryFromRequestUrl(req) {
   const requestUrl = new URL(req.url || "/", "http://express.internal");
@@ -41,7 +40,6 @@ export function validateQuery(schema) {
     const parsedQuery = getQueryFromRequestUrl(req);
     const result = schema.safeParse(parsedQuery);
     if (!result.success) {
-      logQueryValidationFailure(req, schema, parsedQuery, result.error.issues);
       return next(
         new AppError(400, "VALIDATION_ERROR", "query are invalid")
       );
