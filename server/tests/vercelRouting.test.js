@@ -121,3 +121,34 @@ test("Vercel API path restoration rejects duplicate internal path parameters", (
   assert.equal(restoreApiPath(req), false);
   assert.equal(req.url.includes("__smartstock_api_path"), true);
 });
+
+test("query validation diagnostics report field metadata without logging values", async () => {
+  const app = express();
+  const router = express.Router();
+  router.get("/products", validateQuery(productListQuerySchema), (req, res) => {
+    res.json(req.validatedQuery);
+  });
+  app.use("/api", router);
+  app.use((error, req, res, next) => {
+    res.status(error.status || 500).json({ error: error.code });
+  });
+
+  const sensitiveValue = "must-never-appear-in-logs";
+  const originalWarn = console.warn;
+  const logArguments = [];
+  console.warn = (...args) => logArguments.push(args.join(" "));
+
+  try {
+    await request(app)
+      .get(`/api/products?page=invalid&privateField=${sensitiveValue}`)
+      .expect(400);
+  } finally {
+    console.warn = originalWarn;
+  }
+
+  const output = logArguments.join("\n");
+  assert.match(output, /\[SmartStock Query Debug\]/);
+  assert.match(output, /privateField/);
+  assert.match(output, /invalid_type|invalid_value|unrecognized_keys/);
+  assert.doesNotMatch(output, new RegExp(sensitiveValue));
+});
