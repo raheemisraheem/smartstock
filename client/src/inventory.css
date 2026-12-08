@@ -14,6 +14,29 @@
   min-width: 0;
 }
 
+.inventory-toolbar.supplier-toolbar {
+  grid-template-columns: minmax(220px, 1fr);
+}
+
+.supplier-primary {
+  display: grid;
+  min-width: 130px;
+  gap: 2px;
+}
+
+.supplier-primary strong {
+  color: var(--text-primary);
+}
+
+.supplier-primary small {
+  color: var(--text-muted);
+  font-size: 10px;
+}
+
+.supplier-form__address {
+  grid-column: 1 / -1;
+}
+
 .inventory-plan-note {
   display: flex;
   align-items: center;

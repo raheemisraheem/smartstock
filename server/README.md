@@ -36,11 +36,21 @@ is not, to support local HTTP development. The cookie is `SameSite=Lax` and scop
 | `POST` | `/api/auth/switch-org` | Switch to an active membership. Requires a bearer access token. Body: `{ "orgId" }`. Returns a new access token and refresh cookie. |
 | `GET` | `/api/auth/me` | Return the authenticated user and organization memberships. Requires a bearer access token. |
 | `GET` | `/api/organizations/:orgId` | Read organization plan/name details. Requires active membership, matching authenticated tenant, and owner or manager role. A different tenant ID returns `404`. |
+| `GET` | `/api/suppliers` | Search and paginate active suppliers in the current organization. All active roles may read. |
+| `GET` | `/api/suppliers/:id` | Read one active supplier in the current organization. |
+| `POST` | `/api/suppliers` | Create a supplier. Owner/manager only. Free organizations are limited to five active suppliers; Pro and Business are unlimited. |
+| `PATCH` | `/api/suppliers/:id` | Update supplier contact and lead-time details. Owner/manager only. |
+| `DELETE` | `/api/suppliers/:id` | Soft-archive a supplier. Owner/manager only; blocked while an active product references it. |
+| `GET` | `/api/products?supplierId=:id` | Filter active products by an active supplier in the same organization. |
 | `GET` | `/api/health` | Report API and MongoDB connection status. |
 
 Validation errors return `400`; invalid credentials and invalid/expired tokens return
 `401`; suspended or removed membership returns `403`. API errors use
 `{ "error": { "code": "...", "message": "..." } }`.
+
+Supplier records are organization-scoped. Optional contact fields are `contactName`,
+`email`, `phone`, `gstin`, and `address`; `leadTimeDays` defaults to zero. Supplier
+archival sets `isActive` to false and retains the record.
 
 ## Run
 

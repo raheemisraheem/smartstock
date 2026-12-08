@@ -4,6 +4,7 @@ import Organization from "../models/Organization.js";
 import Product from "../models/Product.js";
 import ProductVariant from "../models/ProductVariant.js";
 import StockLevel from "../models/StockLevel.js";
+import Supplier from "../models/Supplier.js";
 import { AppError } from "../utils/AppError.js";
 
 export function toObjectId(value) {
@@ -53,6 +54,19 @@ export function assertCategoryInOrganization(orgId, categoryId, session) {
       if (!category) throw new AppError(404, "NOT_FOUND", "Category not found");
       return category;
     });
+}
+
+export async function assertSupplierInOrganization(orgId, supplierId, session) {
+  if (supplierId == null) return null;
+  let query = Supplier.findOne({
+    _id: supplierId,
+    orgId: toObjectId(orgId),
+    isActive: true,
+  });
+  if (session) query = query.session(session);
+  const supplier = await query;
+  if (!supplier) throw new AppError(404, "NOT_FOUND", "Supplier not found");
+  return supplier;
 }
 
 export async function assertSkuAvailable(orgId, sku, session, excluded = {}) {

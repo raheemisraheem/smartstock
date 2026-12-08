@@ -8,6 +8,7 @@ import { getInventoryLimits } from "../config/inventoryPlans.js";
 import { AppError } from "../utils/AppError.js";
 import {
   assertCategoryInOrganization,
+  assertSupplierInOrganization,
   assertSkuAvailable,
   insertStockLevels,
   lockOrganization,
@@ -180,6 +181,10 @@ export async function listProducts(orgId, query, canViewCosts) {
     if (!category) throw new AppError(404, "NOT_FOUND", "Category not found");
     match.categoryId = toObjectId(query.categoryId);
   }
+  if (query.supplierId) {
+    await assertSupplierInOrganization(orgId, toObjectId(query.supplierId));
+    match.supplierId = toObjectId(query.supplierId);
+  }
   if (query.search) {
     const search = new RegExp(escapeRegex(query.search), "i");
     match.$or = [{ name: search }, { sku: search }];
@@ -334,6 +339,9 @@ export async function createProduct(orgId, userId, input) {
       if (input.categoryId) {
         await assertCategoryInOrganization(orgId, toObjectId(input.categoryId), session);
       }
+      if (input.supplierId) {
+        await assertSupplierInOrganization(orgId, toObjectId(input.supplierId), session);
+      }
       await assertSkuAvailable(orgId, input.sku, session);
       const locations = await getActiveLocations(orgId, session);
       if (!locations.length) {
@@ -370,6 +378,9 @@ export async function updateProduct(orgId, productId, input, canViewCosts) {
       }
       if (input.categoryId) {
         await assertCategoryInOrganization(orgId, toObjectId(input.categoryId), session);
+      }
+      if (Object.hasOwn(input, "supplierId") && input.supplierId !== null) {
+        await assertSupplierInOrganization(orgId, toObjectId(input.supplierId), session);
       }
 
       if (input.hasVariants !== undefined && input.hasVariants !== product.hasVariants) {

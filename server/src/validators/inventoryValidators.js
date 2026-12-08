@@ -120,6 +120,7 @@ export const productListQuerySchema = z.object({
   ...paginationFields,
   search: z.string().trim().max(100).default(""),
   categoryId: objectId.optional(),
+  supplierId: objectId.optional(),
   stockStatus: z.enum(["in_stock", "low_stock", "out_of_stock"]).optional(),
   sort: z.enum(["name", "sku", "price", "quantity", "createdAt"]).default("name"),
 }).strict();

@@ -21,6 +21,7 @@ let RefreshToken;
 let Category;
 let Product;
 let ProductVariant;
+let Supplier;
 let StockLevel;
 let StockLog;
 
@@ -39,6 +40,7 @@ before(async () => {
   ({ default: Category } = await import("../src/models/Category.js"));
   ({ default: Product } = await import("../src/models/Product.js"));
   ({ default: ProductVariant } = await import("../src/models/ProductVariant.js"));
+  ({ default: Supplier } = await import("../src/models/Supplier.js"));
   ({ default: StockLevel } = await import("../src/models/StockLevel.js"));
   ({ default: StockLog } = await import("../src/models/StockLog.js"));
 
@@ -52,6 +54,7 @@ before(async () => {
     Category.init(),
     Product.init(),
     ProductVariant.init(),
+    Supplier.init(),
     StockLevel.init(),
     StockLog.init(),
   ]);
@@ -68,6 +71,7 @@ beforeEach(async () => {
     Category.deleteMany({}),
     Product.deleteMany({}),
     ProductVariant.deleteMany({}),
+    Supplier.deleteMany({}),
     StockLevel.deleteMany({}),
     StockLog.deleteMany({}),
   ]);
@@ -118,6 +122,26 @@ function productInput(overrides = {}) {
     hasVariants: false,
     ...overrides,
   };
+}
+
+function supplierInput(overrides = {}) {
+  return {
+    name: `Supplier ${sequence}`,
+    contactName: "Ravi Kumar",
+    email: `supplier${sequence}@inventory-test.example`,
+    phone: "+91 9876543210",
+    gstin: "27AAPFU0939F1ZV",
+    address: "12 Market Road",
+    leadTimeDays: 4,
+    ...overrides,
+  };
+}
+
+function postSupplier(token, overrides = {}) {
+  return request(app)
+    .post("/api/suppliers")
+    .set(authorized(token))
+    .send(supplierInput(overrides));
 }
 
 function postProduct(token, overrides = {}) {
@@ -418,6 +442,234 @@ test("free plan limits active products and locations", async () => {
     .send({ name: "Extra location" })
     .expect(403);
   assert.equal(locationCapped.body.error.code, "PLAN_LIMIT_REACHED");
+});
+
+test("supplier CRUD searches, paginates, updates and soft-archives tenant records", async () => {
+  const owner = await registerOwner();
+  const first = await postSupplier(owner.token, { name: "Alpha Supply" }).expect(201);
+  await postSupplier(owner.token, { name: "Beta Supply" }).expect(201);
+
+  assert.equal(first.body.supplier.name, "Alpha Supply");
+  assert.equal(first.body.supplier.email, `supplier${sequence}@inventory-test.example`);
+  assert.equal(first.body.supplier.orgId, undefined);
+  const detail = await request(app)
+    .get(`/api/suppliers/${first.body.supplier.id}`)
+    .set(authorized(owner.token))
+    .expect(200);
+  assert.equal(detail.body.supplier.id, first.body.supplier.id);
+
+  const firstPage = await request(app)
+    .get("/api/suppliers?search=Supply&limit=1&page=1")
+    .set(authorized(owner.token))
+    .expect(200);
+  assert.equal(firstPage.body.pagination.total, 2);
+  assert.equal(firstPage.body.pagination.totalPages, 2);
+  assert.equal(firstPage.body.suppliers[0].name, "Alpha Supply");
+
+  const secondPage = await request(app)
+    .get("/api/suppliers?search=Supply&limit=1&page=2")
+    .set(authorized(owner.token))
+    .expect(200);
+  assert.equal(secondPage.body.suppliers[0].name, "Beta Supply");
+
+  const updated = await request(app)
+    .patch(`/api/suppliers/${first.body.supplier.id}`)
+    .set(authorized(owner.token))
+    .send({ name: "Alpha Wholesale", leadTimeDays: 7 })
+    .expect(200);
+  assert.equal(updated.body.supplier.name, "Alpha Wholesale");
+  assert.equal(updated.body.supplier.leadTimeDays, 7);
+
+  await request(app)
+    .delete(`/api/suppliers/${first.body.supplier.id}`)
+    .set(authorized(owner.token))
+    .expect(200);
+  assert.equal(
+    await Supplier.findById(first.body.supplier.id).then((supplier) => supplier.isActive),
+    false
+  );
+  await request(app)
+    .get(`/api/suppliers/${first.body.supplier.id}`)
+    .set(authorized(owner.token))
+    .expect(404);
+  const active = await request(app)
+    .get("/api/suppliers")
+    .set(authorized(owner.token))
+    .expect(200);
+  assert.deepEqual(active.body.suppliers.map((supplier) => supplier.name), ["Beta Supply"]);
+});
+
+test("supplier write permissions allow owners and managers but keep staff read-only", async () => {
+  const owner = await registerOwner();
+  const created = await postSupplier(owner.token).expect(201);
+  const staff = await createStaffMember(owner);
+  const manager = await createStaffMember(owner);
+  await Membership.updateOne(
+    { userId: manager.userId, orgId: owner.orgId },
+    { $set: { role: "manager" } }
+  );
+
+  await request(app)
+    .get("/api/suppliers")
+    .set(authorized(staff.token))
+    .expect(200);
+  await postSupplier(staff.token, { name: "Staff Attempt" }).expect(403);
+  await request(app)
+    .patch(`/api/suppliers/${created.body.supplier.id}`)
+    .set(authorized(staff.token))
+    .send({ name: "Staff Update" })
+    .expect(403);
+  await request(app)
+    .delete(`/api/suppliers/${created.body.supplier.id}`)
+    .set(authorized(staff.token))
+    .expect(403);
+
+  await request(app)
+    .patch(`/api/suppliers/${created.body.supplier.id}`)
+    .set(authorized(manager.token))
+    .send({ name: "Manager Update" })
+    .expect(200);
+  await postSupplier(manager.token, { name: "Manager-created supplier" }).expect(201);
+});
+
+test("supplier endpoints and product links are isolated to the active tenant", async () => {
+  const owner = await registerOwner();
+  const created = await postSupplier(owner.token, { name: "Tenant A Supplier" }).expect(201);
+  const otherTenant = await createOtherOrganization(owner);
+
+  const otherSupplier = await postSupplier(otherTenant.token, {
+    name: "Tenant B Supplier",
+  }).expect(201);
+  const otherList = await request(app)
+    .get("/api/suppliers")
+    .set(authorized(otherTenant.token))
+    .expect(200);
+  assert.deepEqual(otherList.body.suppliers.map((supplier) => supplier.id), [
+    otherSupplier.body.supplier.id,
+  ]);
+  await request(app)
+    .get(`/api/suppliers/${created.body.supplier.id}`)
+    .set(authorized(otherTenant.token))
+    .expect(404);
+  await request(app)
+    .patch(`/api/suppliers/${created.body.supplier.id}`)
+    .set(authorized(otherTenant.token))
+    .send({ name: "Cross-tenant update" })
+    .expect(404);
+  await request(app)
+    .delete(`/api/suppliers/${created.body.supplier.id}`)
+    .set(authorized(otherTenant.token))
+    .expect(404);
+  await postProduct(otherTenant.token, {
+    sku: "CROSS-TENANT-SUPPLIER",
+    supplierId: created.body.supplier.id,
+  }).expect(404);
+  const otherProduct = await postProduct(otherTenant.token, {
+    sku: "TENANT-B-UNLINKED",
+  }).expect(201);
+  await request(app)
+    .patch(`/api/products/${otherProduct.body.product.id}`)
+    .set(authorized(otherTenant.token))
+    .send({ supplierId: created.body.supplier.id })
+    .expect(404);
+  await request(app)
+    .get(`/api/products?supplierId=${created.body.supplier.id}`)
+    .set(authorized(otherTenant.token))
+    .expect(404);
+});
+
+test("supplier validation rejects malformed fields, queries and uncontrolled status changes", async () => {
+  const owner = await registerOwner();
+  await postSupplier(owner.token, { email: "not-an-email" }).expect(400);
+  await postSupplier(owner.token, { gstin: "INVALID-GSTIN" }).expect(400);
+  await postSupplier(owner.token, { phone: "call me" }).expect(400);
+  await postSupplier(owner.token, { isActive: false }).expect(400);
+  await postSupplier(owner.token, { name: "" }).expect(400);
+  await request(app)
+    .get("/api/suppliers?page=0")
+    .set(authorized(owner.token))
+    .expect(400);
+  await request(app)
+    .get("/api/suppliers?unexpected=value")
+    .set(authorized(owner.token))
+    .expect(400);
+});
+
+test("free supplier limit is concurrency-safe and Pro and Business plans are unlimited", async () => {
+  const freeOwner = await registerOwner();
+  await Supplier.insertMany(
+    Array.from({ length: 4 }, (_, index) => ({
+      orgId: freeOwner.orgId,
+      name: `Seeded Supplier ${index}`,
+    }))
+  );
+  const concurrentResults = await Promise.all([
+    postSupplier(freeOwner.token, { name: "Concurrent Supplier A" }),
+    postSupplier(freeOwner.token, { name: "Concurrent Supplier B" }),
+  ]);
+  assert.deepEqual(
+    concurrentResults.map((result) => result.status).sort(),
+    [201, 403]
+  );
+  assert.equal(
+    await Supplier.countDocuments({ orgId: freeOwner.orgId, isActive: true }),
+    5
+  );
+
+  for (const plan of ["pro", "business"]) {
+    const owner = await registerOwner();
+    await Organization.updateOne({ _id: owner.orgId }, { $set: { plan } });
+    for (let index = 0; index < 6; index += 1) {
+      await postSupplier(owner.token, { name: `${plan} Supplier ${index}` }).expect(201);
+    }
+  }
+});
+
+test("products can link only active same-tenant suppliers and block archiving while linked", async () => {
+  const owner = await registerOwner();
+  const supplier = await postSupplier(owner.token, { name: "Catalog Supplier" }).expect(201);
+  const otherSupplier = await postSupplier(owner.token, { name: "Alternate Supplier" }).expect(201);
+  const product = await postProduct(owner.token, {
+    sku: "SUPPLIER-LINKED-PRODUCT",
+    supplierId: supplier.body.supplier.id,
+  }).expect(201);
+  await postProduct(owner.token, {
+    sku: "SUPPLIER-FILTER-OTHER",
+    supplierId: otherSupplier.body.supplier.id,
+  }).expect(201);
+  assert.equal(product.body.product.supplierId, supplier.body.supplier.id);
+
+  const filtered = await request(app)
+    .get(`/api/products?supplierId=${supplier.body.supplier.id}`)
+    .set(authorized(owner.token))
+    .expect(200);
+  assert.deepEqual(
+    filtered.body.products.map((item) => item.id),
+    [product.body.product.id]
+  );
+
+  await request(app)
+    .delete(`/api/suppliers/${supplier.body.supplier.id}`)
+    .set(authorized(owner.token))
+    .expect(409);
+  await request(app)
+    .patch(`/api/products/${product.body.product.id}`)
+    .set(authorized(owner.token))
+    .send({ supplierId: otherSupplier.body.supplier.id })
+    .expect(200);
+  await request(app)
+    .patch(`/api/products/${product.body.product.id}`)
+    .set(authorized(owner.token))
+    .send({ supplierId: null })
+    .expect(200);
+  await request(app)
+    .delete(`/api/suppliers/${supplier.body.supplier.id}`)
+    .set(authorized(owner.token))
+    .expect(200);
+  await postProduct(owner.token, {
+    sku: "ARCHIVED-SUPPLIER-LINK",
+    supplierId: supplier.body.supplier.id,
+  }).expect(404);
 });
 
 test("location creation, default switching, deactivation and reactivation preserve zero stock", async () => {

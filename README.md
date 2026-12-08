@@ -10,6 +10,7 @@ Small businesses need a reliable way to organize products and locations, control
 
 - Registration, login, session restoration, organization membership, role-based access, and logout.
 - Tenant-scoped products, categories, variants, locations, and zero-initialized stock levels.
+- Tenant-scoped supplier management with role controls, soft archival, product linking, and plan limits.
 - Transactional stock-in, stock-out, damage, and absolute adjustment operations.
 - Per-organization idempotency protection and stock movement history.
 - Inventory search, filters, pagination, status indicators, and dashboard summaries.
@@ -20,9 +21,8 @@ Small businesses need a reliable way to organize products and locations, control
 | Feature | Status |
 | --- | --- |
 | Authentication, organizations, memberships, and RBAC | Implemented |
-| Products, categories, variants, and locations | Implemented |
+| Products, categories, variants, locations, and suppliers | Implemented |
 | Stock operations, movement ledger, inventory summary | Implemented |
-| Suppliers | Deferred; the Suppliers route is a placeholder |
 | Purchase orders | Deferred; the route is a placeholder |
 | Reports | Deferred; the route is a placeholder |
 | Team invitations | Deferred; membership/RBAC exists, invitations do not |
@@ -52,7 +52,7 @@ The browser sends API requests to the same-origin `/api` path. Vercel routes `/a
 
 - `Organization`, `User`, and `Membership`: tenants, accounts, and role-bearing membership.
 - `Location`: organization stock locations.
-- `Category`, `Product`, and `ProductVariant`: catalog data.
+- `Category`, `Product`, `ProductVariant`, and `Supplier`: tenant-scoped catalog data and supplier references.
 - `StockLevel`: integer quantities per organization, location, product, and optional variant.
 - `StockLog`: movement type, signed quantity delta, before/after balances, reason/reference, actor, and idempotency metadata.
 
@@ -120,13 +120,16 @@ All application APIs are under `/api`.
 
 - `/api/auth/*`: registration, login, refresh, logout, and session operations.
 - `/api/organizations/*`: organization and membership context.
-- `/api/products`, `/api/categories`, `/api/locations`: catalog and location operations.
+- `/api/products`, `/api/categories`, `/api/locations`, `/api/suppliers`: tenant-scoped catalog and supplier operations.
 - `/api/inventory`, `/api/dashboard/summary`: stock records and dashboard metrics.
 - `/api/stock/restock`, `/api/stock/sell`, `/api/stock/adjust`, `/api/stock/damage`: transactional stock mutations.
 - `/api/stock/movements`, `/api/stock/movements/:id`: tenant-scoped read-only movement history.
 - `/api/health`: unauthenticated service/database health check for the hosting platform.
 
 Request schemas are validated server-side. Product/catalog management and stock operation permissions are enforced by the API.
+Owners and managers can create, edit, and archive suppliers; staff can read them.
+Free organizations can have up to five active suppliers; Pro and Business plans
+have no supplier cap. Suppliers linked to active products cannot be archived.
 
 ## Testing and quality checks
 
@@ -221,7 +224,6 @@ Review the listed staged and unstaged file names before staging anything. Keep p
 
 ## Limitations and roadmap
 
-- Supplier management and supplier reference validation.
 - Purchase orders, reporting workflows, team invitations, organization settings, and real notifications.
 - Additional integration/browser tests for production cookie, CORS, and deployment behavior.
 - Production monitoring, backups, and operational runbooks.

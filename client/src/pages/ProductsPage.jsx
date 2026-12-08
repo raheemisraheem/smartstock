@@ -32,12 +32,14 @@ import {
   saveProduct,
   saveVariant,
 } from "../services/inventory";
+import { fetchSupplier, fetchSuppliers } from "../services/suppliers";
 
 const initialProductForm = {
   name: "",
   sku: "",
   barcode: "",
   categoryId: "",
+  supplierId: "",
   unit: "pcs",
   hsnCode: "",
   gstRate: "0",
@@ -58,6 +60,7 @@ function productFormFrom(product) {
     sku: product.sku,
     barcode: product.barcode || "",
     categoryId: product.categoryId || "",
+    supplierId: product.supplierId || "",
     unit: product.unit,
     hsnCode: product.hsnCode || "",
     gstRate: String(product.gstRate ?? 0),
@@ -107,9 +110,12 @@ export function ProductsPage() {
   const [filters, setFilters] = useState({
     search: "",
     categoryId: "",
+    supplierId: "",
     stockStatus: "",
     page: 1,
   });
+  const [supplierFilterSearch, setSupplierFilterSearch] = useState("");
+  const [productSupplierSearch, setProductSupplierSearch] = useState("");
   const [productDialog, setProductDialog] = useState(() =>
     searchParams.get("new") === "1" && canManage ? { id: null } : null
   );
@@ -130,6 +136,7 @@ export function ProductsPage() {
       limit: 10,
       search: filters.search,
       ...(filters.categoryId ? { categoryId: filters.categoryId } : {}),
+      ...(filters.supplierId ? { supplierId: filters.supplierId } : {}),
       ...(filters.stockStatus ? { stockStatus: filters.stockStatus } : {}),
     }),
     enabled: Boolean(activeOrganizationId),
@@ -138,6 +145,26 @@ export function ProductsPage() {
     queryKey: ["categories", activeOrganizationId],
     queryFn: fetchCategories,
     enabled: Boolean(activeOrganizationId),
+  });
+  const supplierFilterQuery = useQuery({
+    queryKey: ["supplier-options", activeOrganizationId, "filter", supplierFilterSearch],
+    queryFn: () => fetchSuppliers({ search: supplierFilterSearch, page: 1, limit: 100 }),
+    enabled: Boolean(activeOrganizationId),
+  });
+  const productSupplierOptionsQuery = useQuery({
+    queryKey: ["supplier-options", activeOrganizationId, "product", productSupplierSearch],
+    queryFn: () => fetchSuppliers({ search: productSupplierSearch, page: 1, limit: 100 }),
+    enabled: Boolean(activeOrganizationId && productDialog),
+  });
+  const productSupplierQuery = useQuery({
+    queryKey: ["supplier", activeOrganizationId, productForm.supplierId],
+    queryFn: () => fetchSupplier(productForm.supplierId),
+    enabled: Boolean(activeOrganizationId && productDialog && productForm.supplierId),
+  });
+  const filterSupplierQuery = useQuery({
+    queryKey: ["supplier", activeOrganizationId, filters.supplierId],
+    queryFn: () => fetchSupplier(filters.supplierId),
+    enabled: Boolean(activeOrganizationId && filters.supplierId),
   });
   const detailQuery = useQuery({
     queryKey: ["product", activeOrganizationId, user?.id, role, detailsId],
@@ -236,6 +263,7 @@ export function ProductsPage() {
   }, [searchParams, setSearchParams, canManage]);
 
   function openProductForm(item) {
+    setProductSupplierSearch("");
     setProductDialog(item ? { id: item.id } : { id: null });
     setProductForm(productFormFrom(item));
   }
@@ -253,6 +281,7 @@ export function ProductsPage() {
         sku: productForm.sku.trim(),
         barcode: productForm.barcode.trim() || null,
         categoryId: productForm.categoryId || null,
+        supplierId: productForm.supplierId || null,
         unit: productForm.unit,
         hsnCode: productForm.hsnCode.trim() || null,
         gstRate: Number(productForm.gstRate),
@@ -349,6 +378,24 @@ export function ProductsPage() {
     { value: "", label: "All categories" },
     ...categories.map((category) => ({ value: category.id, label: category.name })),
   ];
+  const productSuppliers = productSupplierOptionsQuery.data?.suppliers || [];
+  const filterSuppliers = supplierFilterQuery.data?.suppliers || [];
+  const productSupplier = productSupplierQuery.data;
+  const filterSupplier = filterSupplierQuery.data;
+  const productSupplierOptions = [
+    { value: "", label: "No supplier" },
+    ...productSuppliers.map((supplier) => ({ value: supplier.id, label: supplier.name })),
+    ...(productSupplier && !productSuppliers.some((supplier) => supplier.id === productSupplier.id)
+      ? [{ value: productSupplier.id, label: productSupplier.name }]
+      : []),
+  ];
+  const filterSupplierOptions = [
+    { value: "", label: "All suppliers" },
+    ...filterSuppliers.map((supplier) => ({ value: supplier.id, label: supplier.name })),
+    ...(filterSupplier && !filterSuppliers.some((supplier) => supplier.id === filterSupplier.id)
+      ? [{ value: filterSupplier.id, label: filterSupplier.name }]
+      : []),
+  ];
   const unitOptions = ["pcs", "kg", "g", "l", "ml", "box", "pack"].map((unit) => ({
     value: unit,
     label: unit,
@@ -393,6 +440,20 @@ export function ProductsPage() {
           value={filters.categoryId}
           onChange={(event) => setFilters((current) => ({ ...current, categoryId: event.target.value, page: 1 }))}
         />
+        <TextInput
+          id="products-supplier-search"
+          label="Find supplier"
+          placeholder="Search supplier names"
+          value={supplierFilterSearch}
+          onChange={(event) => setSupplierFilterSearch(event.target.value)}
+        />
+        <SelectInput
+          id="products-supplier"
+          label="Supplier"
+          options={filterSupplierOptions}
+          value={filters.supplierId}
+          onChange={(event) => setFilters((current) => ({ ...current, supplierId: event.target.value, page: 1 }))}
+        />
         <SelectInput
           id="products-stock-status"
           label="Stock status"
@@ -406,6 +467,12 @@ export function ProductsPage() {
           onChange={(event) => setFilters((current) => ({ ...current, stockStatus: event.target.value, page: 1 }))}
         />
       </section>
+      {supplierFilterQuery.isError ? (
+        <ErrorState
+          message={getInventoryError(supplierFilterQuery.error, "Supplier options could not be loaded")}
+          onRetry={() => supplierFilterQuery.refetch()}
+        />
+      ) : null}
 
       {productQuery.isError ? (
         <ErrorState message={getInventoryError(productQuery.error, "Products could not be loaded")} onRetry={() => productQuery.refetch()} />
@@ -428,11 +495,11 @@ export function ProductsPage() {
         <div className="inventory-empty">
           <EmptyState
             icon={Box}
-            title={filters.search || filters.categoryId || filters.stockStatus ? "No matching products" : "No products yet"}
-            description={filters.search || filters.categoryId || filters.stockStatus
+            title={filters.search || filters.categoryId || filters.supplierId || filters.stockStatus ? "No matching products" : "No products yet"}
+            description={filters.search || filters.categoryId || filters.supplierId || filters.stockStatus
               ? "Try changing or clearing the filters."
               : "Add your first product to start building your catalog."}
-            action={canManage && !filters.search && !filters.categoryId && !filters.stockStatus
+            action={canManage && !filters.search && !filters.categoryId && !filters.supplierId && !filters.stockStatus
               ? <Button onClick={() => openProductForm(null)}><Plus size={16} /> Add product</Button>
               : null}
           />
@@ -450,6 +517,46 @@ export function ProductsPage() {
           <TextInput id="product-sku" label="SKU" name="sku" value={productForm.sku} onChange={updateProductField} required maxLength={80} />
           <TextInput id="product-barcode" label="Barcode (optional)" name="barcode" value={productForm.barcode} onChange={updateProductField} maxLength={128} />
           <SelectInput id="product-category" label="Category" name="categoryId" value={productForm.categoryId} onChange={updateProductField} options={[{ value: "", label: "Uncategorized" }, ...categories.map((category) => ({ value: category.id, label: category.name }))]} />
+          <TextInput
+            id="product-supplier-search"
+            label="Find supplier"
+            placeholder="Search supplier names"
+            value={productSupplierSearch}
+            onChange={(event) => setProductSupplierSearch(event.target.value)}
+          />
+          <SelectInput
+            id="product-supplier"
+            label="Supplier"
+            name="supplierId"
+            value={productForm.supplierId}
+            onChange={updateProductField}
+            options={productSupplierOptions}
+            disabled={productSupplierOptionsQuery.isPending}
+          />
+          {productSupplierOptionsQuery.isError ? (
+            <div className="error-state" role="alert">
+              <p>{getInventoryError(productSupplierOptionsQuery.error, "Supplier options could not be loaded")}</p>
+              <Button
+                type="button"
+                variant="secondary"
+                onClick={() => productSupplierOptionsQuery.refetch()}
+              >
+                Retry supplier search
+              </Button>
+            </div>
+          ) : null}
+          {productSupplierQuery.isError ? (
+            <div className="error-state" role="alert">
+              <p>{getInventoryError(productSupplierQuery.error, "Selected supplier could not be loaded")}</p>
+              <Button
+                type="button"
+                variant="secondary"
+                onClick={() => productSupplierQuery.refetch()}
+              >
+                Retry selected supplier
+              </Button>
+            </div>
+          ) : null}
           <SelectInput id="product-unit" label="Unit" name="unit" value={productForm.unit} onChange={updateProductField} options={unitOptions} />
           <TextInput id="product-price" label="Selling price" name="price" type="text" inputMode="decimal" placeholder="0.00" value={productForm.price} onChange={updateProductField} prefix="₹" hint="Use a non-negative amount with up to 2 decimal places (e.g. 125.50)." required />
           <TextInput id="product-cost" label="Cost price (optional)" name="costPrice" type="text" inputMode="decimal" placeholder="0.00" value={productForm.costPrice} onChange={updateProductField} prefix="₹" hint="Optional. Enter up to 2 decimal places; leave blank if unknown." />
