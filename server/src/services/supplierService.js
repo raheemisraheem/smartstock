@@ -1,5 +1,6 @@
 import Organization from "../models/Organization.js";
 import Product from "../models/Product.js";
+import PurchaseOrder from "../models/PurchaseOrder.js";
 import Supplier from "../models/Supplier.js";
 import { getInventoryLimits } from "../config/inventoryPlans.js";
 import { AppError } from "../utils/AppError.js";
@@ -135,6 +136,18 @@ export async function archiveSupplier(orgId, supplierId) {
         409,
         "SUPPLIER_IN_USE",
         "Reassign active products before archiving this supplier"
+      );
+    }
+    const linkedPurchaseOrder = await PurchaseOrder.exists({
+      orgId: toObjectId(orgId),
+      supplierId: supplier._id,
+      status: { $in: ["draft", "sent"] },
+    }).session(session);
+    if (linkedPurchaseOrder) {
+      throw new AppError(
+        409,
+        "SUPPLIER_IN_USE",
+        "Cancel or complete open purchase orders before archiving this supplier"
       );
     }
 

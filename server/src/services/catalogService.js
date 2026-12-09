@@ -3,6 +3,7 @@ import Location from "../models/Location.js";
 import Organization from "../models/Organization.js";
 import Product from "../models/Product.js";
 import ProductVariant from "../models/ProductVariant.js";
+import PurchaseOrder from "../models/PurchaseOrder.js";
 import StockLevel from "../models/StockLevel.js";
 import { getInventoryLimits } from "../config/inventoryPlans.js";
 import { AppError } from "../utils/AppError.js";
@@ -384,6 +385,18 @@ export async function updateProduct(orgId, productId, input, canViewCosts) {
       }
 
       if (input.hasVariants !== undefined && input.hasVariants !== product.hasVariants) {
+        const linkedPurchaseOrder = await PurchaseOrder.exists({
+          orgId: toObjectId(orgId),
+          "items.productId": product._id,
+          status: { $in: ["draft", "sent"] },
+        }).session(session);
+        if (linkedPurchaseOrder) {
+          throw new AppError(
+            409,
+            "PRODUCT_IN_PURCHASE_ORDER",
+            "Cancel open purchase orders before changing variant tracking"
+          );
+        }
         const hasStock = await StockLevel.exists({
           orgId,
           productId: product._id,
@@ -423,6 +436,18 @@ export async function archiveProduct(orgId, productId) {
   await withTransaction(async (session) => {
     await lockOrganization(orgId, session);
     const product = await getProductDocument(orgId, productId, session);
+    const linkedPurchaseOrder = await PurchaseOrder.exists({
+      orgId: toObjectId(orgId),
+      "items.productId": product._id,
+      status: { $in: ["draft", "sent"] },
+    }).session(session);
+    if (linkedPurchaseOrder) {
+      throw new AppError(
+        409,
+        "PRODUCT_IN_PURCHASE_ORDER",
+        "Cancel open purchase orders before archiving this product"
+      );
+    }
     const hasStock = await StockLevel.exists({
       orgId,
       productId: product._id,
@@ -553,6 +578,18 @@ export async function archiveVariant(orgId, productId, variantId) {
       isActive: true,
     }).session(session);
     if (!variant) throw new AppError(404, "NOT_FOUND", "Variant not found");
+    const linkedPurchaseOrder = await PurchaseOrder.exists({
+      orgId: toObjectId(orgId),
+      "items.variantId": variant._id,
+      status: { $in: ["draft", "sent"] },
+    }).session(session);
+    if (linkedPurchaseOrder) {
+      throw new AppError(
+        409,
+        "VARIANT_IN_PURCHASE_ORDER",
+        "Cancel open purchase orders before archiving this variant"
+      );
+    }
     const hasStock = await StockLevel.exists({
       orgId,
       productId,

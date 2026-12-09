@@ -11,6 +11,7 @@ import organizationRoutes from "./routes/organizationRoutes.js";
 import inventoryRoutes from "./routes/inventoryRoutes.js";
 import stockRoutes from "./routes/stockRoutes.js";
 import supplierRoutes from "./routes/supplierRoutes.js";
+import purchaseOrderRoutes from "./routes/purchaseOrderRoutes.js";
 
 export function createApp() {
   const config = getConfig();
@@ -41,6 +42,7 @@ export function createApp() {
   app.use("/api/auth", authRoutes);
   app.use("/api/organizations", organizationRoutes);
   app.use("/api/suppliers", supplierRoutes);
+  app.use("/api/purchase-orders", purchaseOrderRoutes);
   app.use("/api", inventoryRoutes);
   app.use("/api/stock", stockRoutes);
   app.use(notFoundHandler);

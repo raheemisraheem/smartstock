@@ -22,6 +22,8 @@ let Category;
 let Product;
 let ProductVariant;
 let Supplier;
+let PurchaseOrder;
+let Counter;
 let StockLevel;
 let StockLog;
 
@@ -41,6 +43,8 @@ before(async () => {
   ({ default: Product } = await import("../src/models/Product.js"));
   ({ default: ProductVariant } = await import("../src/models/ProductVariant.js"));
   ({ default: Supplier } = await import("../src/models/Supplier.js"));
+  ({ default: PurchaseOrder } = await import("../src/models/PurchaseOrder.js"));
+  ({ default: Counter } = await import("../src/models/Counter.js"));
   ({ default: StockLevel } = await import("../src/models/StockLevel.js"));
   ({ default: StockLog } = await import("../src/models/StockLog.js"));
 
@@ -55,6 +59,8 @@ before(async () => {
     Product.init(),
     ProductVariant.init(),
     Supplier.init(),
+    PurchaseOrder.init(),
+    Counter.init(),
     StockLevel.init(),
     StockLog.init(),
   ]);
@@ -72,6 +78,8 @@ beforeEach(async () => {
     Product.deleteMany({}),
     ProductVariant.deleteMany({}),
     Supplier.deleteMany({}),
+    PurchaseOrder.deleteMany({}),
+    Counter.deleteMany({}),
     StockLevel.deleteMany({}),
     StockLog.deleteMany({}),
   ]);
@@ -151,6 +159,22 @@ function postProduct(token, overrides = {}) {
     .send(productInput(overrides));
 }
 
+function purchaseOrderInput(supplierId, locationId, productId, overrides = {}) {
+  return {
+    supplierId,
+    locationId,
+    items: [{ productId, qtyOrdered: 3, unitCost: 199 }],
+    ...overrides,
+  };
+}
+
+function postPurchaseOrder(token, input) {
+  return request(app)
+    .post("/api/purchase-orders")
+    .set(authorized(token))
+    .send(input);
+}
+
 function postMovement(token, operation, input) {
   const { idempotencyKey = randomUUID(), ...payload } = input;
   return request(app)
@@ -159,13 +183,13 @@ function postMovement(token, operation, input) {
     .send({ ...payload, idempotencyKey });
 }
 
-async function createStaffMember(owner) {
+async function createStaffMember(owner, role = "staff") {
   sequence += 1;
   const registration = await request(app)
     .post("/api/auth/register")
     .send({
-      shopName: "Staff Test Shop",
-      name: "Staff User",
+      shopName: `${role} Test Shop`,
+      name: `${role} User`,
       email: `staff${sequence}@inventory-test.example`,
       password: "correct-horse-battery",
     })
@@ -174,7 +198,7 @@ async function createStaffMember(owner) {
   await Membership.create({
     userId: staffUser._id,
     orgId: owner.orgId,
-    role: "staff",
+    role,
     status: "active",
   });
   staffUser.lastActiveOrgId = owner.orgId;
@@ -1069,4 +1093,443 @@ test("variant and location movements stay isolated and history filters use real 
     .set(authorized(owner.token))
     .expect(404);
   assert.equal(await StockLog.countDocuments({ orgId: owner.orgId }), 2);
+});
+
+test("purchase orders support draft edits, tenant-scoped listing and valid lifecycle transitions", async () => {
+  const owner = await registerOwner();
+  await Organization.updateOne({ _id: owner.orgId }, { $set: { plan: "pro" } });
+  const supplier = await postSupplier(owner.token).expect(201);
+  const product = await postProduct(owner.token, { sku: "PO-LIFECYCLE" }).expect(201);
+  const location = await Location.findOne({ orgId: owner.orgId });
+
+  const created = await postPurchaseOrder(
+    owner.token,
+    purchaseOrderInput(
+      supplier.body.supplier.id,
+      String(location._id),
+      product.body.product.id,
+      {
+        items: [
+          { productId: product.body.product.id, qtyOrdered: 3, unitCost: 199 },
+          { productId: product.body.product.id, qtyOrdered: 2, unitCost: 301 },
+        ],
+      }
+    )
+  ).expect(201);
+  const order = created.body.purchaseOrder;
+  assert.match(order.poNumber, /^PO-\d{4}-\d{4}$/);
+  assert.equal(order.status, "draft");
+  assert.equal(order.totalCost, 1199);
+  assert.deepEqual(order.items.map((item) => item.qtyReceived), [0, 0]);
+
+  const listed = await request(app)
+    .get(`/api/purchase-orders?search=${order.poNumber}&status=draft&page=1&limit=5`)
+    .set(authorized(owner.token))
+    .expect(200);
+  assert.equal(listed.body.pagination.total, 1);
+  assert.equal(listed.body.purchaseOrders[0].id, order.id);
+
+  const edited = await request(app)
+    .patch(`/api/purchase-orders/${order.id}`)
+    .set(authorized(owner.token))
+    .send({
+      items: [{ productId: product.body.product.id, qtyOrdered: 4, unitCost: 300 }],
+    })
+    .expect(200);
+  assert.equal(edited.body.purchaseOrder.totalCost, 1200);
+  assert.equal(edited.body.purchaseOrder.items[0].qtyReceived, 0);
+
+  const detail = await request(app)
+    .get(`/api/purchase-orders/${order.id}`)
+    .set(authorized(owner.token))
+    .expect(200);
+  assert.equal(detail.body.purchaseOrder.id, order.id);
+
+  const sent = await request(app)
+    .post(`/api/purchase-orders/${order.id}/send`)
+    .set(authorized(owner.token))
+    .expect(200);
+  assert.equal(sent.body.purchaseOrder.status, "sent");
+  assert.ok(sent.body.purchaseOrder.sentAt);
+  await request(app)
+    .patch(`/api/purchase-orders/${order.id}`)
+    .set(authorized(owner.token))
+    .send({ items: [{ productId: product.body.product.id, qtyOrdered: 1, unitCost: 1 }] })
+    .expect(409);
+  await request(app)
+    .post(`/api/purchase-orders/${order.id}/send`)
+    .set(authorized(owner.token))
+    .expect(409);
+
+  const cancelled = await request(app)
+    .post(`/api/purchase-orders/${order.id}/cancel`)
+    .set(authorized(owner.token))
+    .expect(200);
+  assert.equal(cancelled.body.purchaseOrder.status, "cancelled");
+  assert.ok(cancelled.body.purchaseOrder.cancelledAt);
+  await request(app)
+    .post(`/api/purchase-orders/${order.id}/cancel`)
+    .set(authorized(owner.token))
+    .expect(409);
+  const draftToCancel = await postPurchaseOrder(owner.token, purchaseOrderInput(
+    supplier.body.supplier.id,
+    String(location._id),
+    product.body.product.id
+  )).expect(201);
+  const cancelledDraft = await request(app)
+    .post(`/api/purchase-orders/${draftToCancel.body.purchaseOrder.id}/cancel`)
+    .set(authorized(owner.token))
+    .expect(200);
+  assert.equal(cancelledDraft.body.purchaseOrder.status, "cancelled");
+  await request(app)
+    .delete(`/api/purchase-orders/${order.id}`)
+    .set(authorized(owner.token))
+    .expect(404);
+});
+
+test("purchase orders are Free-plan view-only and staff cannot write or view costs", async () => {
+  const owner = await registerOwner();
+  const supplier = await postSupplier(owner.token).expect(201);
+  const product = await postProduct(owner.token, { sku: "PO-ROLE" }).expect(201);
+  const location = await Location.findOne({ orgId: owner.orgId });
+  const input = purchaseOrderInput(
+    supplier.body.supplier.id,
+    String(location._id),
+    product.body.product.id
+  );
+
+  await request(app)
+    .get("/api/purchase-orders")
+    .set(authorized(owner.token))
+    .expect(200);
+  await postPurchaseOrder(owner.token, input).expect(403);
+
+  await Organization.updateOne({ _id: owner.orgId }, { $set: { plan: "pro" } });
+  const created = await postPurchaseOrder(owner.token, input).expect(201);
+  const manager = await createStaffMember(owner, "manager");
+  await postPurchaseOrder(manager.token, input).expect(201);
+  const staff = await createStaffMember(owner);
+  const staffList = await request(app)
+    .get("/api/purchase-orders")
+    .set(authorized(staff.token))
+    .expect(200);
+  assert.ok(staffList.body.purchaseOrders.length >= 2);
+  assert.ok(staffList.body.purchaseOrders.every((staffOrder) => {
+    return staffOrder.items[0].unitCost === undefined && staffOrder.totalCost === undefined;
+  }));
+  const staffDetail = await request(app)
+    .get(`/api/purchase-orders/${created.body.purchaseOrder.id}`)
+    .set(authorized(staff.token))
+    .expect(200);
+  assert.equal(staffDetail.body.purchaseOrder.items[0].unitCost, undefined);
+  assert.equal(staffDetail.body.purchaseOrder.totalCost, undefined);
+
+  await Organization.updateOne({ _id: owner.orgId }, { $set: { plan: "free" } });
+  await request(app)
+    .get(`/api/purchase-orders/${created.body.purchaseOrder.id}`)
+    .set(authorized(owner.token))
+    .expect(200);
+  await request(app)
+    .patch(`/api/purchase-orders/${created.body.purchaseOrder.id}`)
+    .set(authorized(owner.token))
+    .send({ items: [{ productId: product.body.product.id, qtyOrdered: 2, unitCost: 1 }] })
+    .expect(403);
+  await request(app)
+    .post(`/api/purchase-orders/${created.body.purchaseOrder.id}/send`)
+    .set(authorized(owner.token))
+    .expect(403);
+  await request(app)
+    .post(`/api/purchase-orders/${created.body.purchaseOrder.id}/cancel`)
+    .set(authorized(owner.token))
+    .expect(403);
+
+  await postPurchaseOrder(staff.token, input).expect(403);
+  await request(app)
+    .patch(`/api/purchase-orders/${created.body.purchaseOrder.id}`)
+    .set(authorized(staff.token))
+    .send({ items: [{ productId: product.body.product.id, qtyOrdered: 2, unitCost: 1 }] })
+    .expect(403);
+  await request(app)
+    .post(`/api/purchase-orders/${created.body.purchaseOrder.id}/send`)
+    .set(authorized(staff.token))
+    .expect(403);
+  await request(app)
+    .post(`/api/purchase-orders/${created.body.purchaseOrder.id}/cancel`)
+    .set(authorized(staff.token))
+    .expect(403);
+});
+
+test("purchase order references, variants and strict validation are tenant-scoped", async () => {
+  const owner = await registerOwner();
+  await Organization.updateOne({ _id: owner.orgId }, { $set: { plan: "business" } });
+  const supplier = await postSupplier(owner.token).expect(201);
+  const product = await postProduct(owner.token, { sku: "PO-REFERENCE" }).expect(201);
+  const location = await Location.findOne({ orgId: owner.orgId });
+  const validInput = purchaseOrderInput(
+    supplier.body.supplier.id,
+    String(location._id),
+    product.body.product.id
+  );
+
+  await postPurchaseOrder(owner.token, { ...validInput, status: "sent" }).expect(400);
+  await postPurchaseOrder(owner.token, {
+    ...validInput,
+    items: [{ ...validInput.items[0], qtyReceived: 1 }],
+  }).expect(400);
+  await postPurchaseOrder(owner.token, {
+    ...validInput,
+    items: [{ ...validInput.items[0], unitCost: 1.5 }],
+  }).expect(400);
+  await postPurchaseOrder(owner.token, {
+    ...validInput,
+    items: [{ ...validInput.items[0], qtyOrdered: 0 }],
+  }).expect(400);
+  await request(app)
+    .get("/api/purchase-orders?status=received")
+    .set(authorized(owner.token))
+    .expect(400);
+
+  const otherTenant = await createOtherOrganization(owner);
+  const foreignSupplier = await postSupplier(otherTenant.token).expect(201);
+  const foreignProduct = await postProduct(otherTenant.token, { sku: "PO-FOREIGN" }).expect(201);
+  const foreignLocation = await Location.findOne({ orgId: otherTenant.id });
+  await postPurchaseOrder(owner.token, {
+    ...validInput,
+    supplierId: foreignSupplier.body.supplier.id,
+  }).expect(404);
+  await postPurchaseOrder(owner.token, {
+    ...validInput,
+    locationId: String(foreignLocation._id),
+  }).expect(404);
+  await postPurchaseOrder(owner.token, {
+    ...validInput,
+    items: [{ ...validInput.items[0], productId: foreignProduct.body.product.id }],
+  }).expect(404);
+
+  const variantProduct = await postProduct(owner.token, {
+    sku: "PO-VARIANT-A",
+    hasVariants: true,
+  }).expect(201);
+  const otherVariantProduct = await postProduct(owner.token, {
+    sku: "PO-VARIANT-B",
+    hasVariants: true,
+  }).expect(201);
+  const variant = await request(app)
+    .post(`/api/products/${variantProduct.body.product.id}/variants`)
+    .set(authorized(owner.token))
+    .send({ sku: "PO-VARIANT-A1", attributes: { size: "M" } })
+    .expect(201);
+  await postPurchaseOrder(owner.token, {
+    ...validInput,
+    items: [{
+      productId: otherVariantProduct.body.product.id,
+      variantId: variant.body.variant.id,
+      qtyOrdered: 1,
+      unitCost: 1,
+    }],
+  }).expect(404);
+  await postPurchaseOrder(owner.token, {
+    ...validInput,
+    items: [{ productId: variantProduct.body.product.id, qtyOrdered: 1, unitCost: 1 }],
+  }).expect(400);
+
+  const archivedSupplier = await postSupplier(owner.token, { name: "PO archived supplier" }).expect(201);
+  await request(app)
+    .delete(`/api/suppliers/${archivedSupplier.body.supplier.id}`)
+    .set(authorized(owner.token))
+    .expect(200);
+  await postPurchaseOrder(owner.token, {
+    ...validInput,
+    supplierId: archivedSupplier.body.supplier.id,
+  }).expect(404);
+
+  const inactiveLocation = await request(app)
+    .post("/api/locations")
+    .set(authorized(owner.token))
+    .send({ name: "PO inactive location" })
+    .expect(201);
+  await request(app)
+    .patch(`/api/locations/${inactiveLocation.body.location.id}`)
+    .set(authorized(owner.token))
+    .send({ isActive: false })
+    .expect(200);
+  await postPurchaseOrder(owner.token, {
+    ...validInput,
+    locationId: inactiveLocation.body.location.id,
+  }).expect(404);
+
+  const archivedProduct = await postProduct(owner.token, { sku: "PO-ARCHIVED" }).expect(201);
+  await request(app)
+    .delete(`/api/products/${archivedProduct.body.product.id}`)
+    .set(authorized(owner.token))
+    .expect(200);
+  await postPurchaseOrder(owner.token, {
+    ...validInput,
+    items: [{ ...validInput.items[0], productId: archivedProduct.body.product.id }],
+  }).expect(404);
+
+  await request(app)
+    .delete(`/api/products/${variantProduct.body.product.id}/variants/${variant.body.variant.id}`)
+    .set(authorized(owner.token))
+    .expect(200);
+  await postPurchaseOrder(owner.token, {
+    ...validInput,
+    items: [{
+      productId: variantProduct.body.product.id,
+      variantId: variant.body.variant.id,
+      qtyOrdered: 1,
+      unitCost: 1,
+    }],
+  }).expect(404);
+
+  await Organization.updateOne({ _id: otherTenant.id }, { $set: { plan: "pro" } });
+  const foreignOrder = await postPurchaseOrder(
+    otherTenant.token,
+    purchaseOrderInput(
+      foreignSupplier.body.supplier.id,
+      String(foreignLocation._id),
+      foreignProduct.body.product.id
+    )
+  ).expect(201);
+  await postPurchaseOrder(owner.token, validInput).expect(201);
+  const tenantList = await request(app)
+    .get("/api/purchase-orders")
+    .set(authorized(owner.token))
+    .expect(200);
+  assert.equal(tenantList.body.pagination.total, 1);
+  await request(app)
+    .get(`/api/purchase-orders/${foreignOrder.body.purchaseOrder.id}`)
+    .set(authorized(owner.token))
+    .expect(404);
+  assert.equal(
+    foreignOrder.body.purchaseOrder.poNumber,
+    tenantList.body.purchaseOrders[0].poNumber
+  );
+});
+
+test("purchase order numbering is atomic per organization and totals stay safe paise integers", async () => {
+  const owner = await registerOwner();
+  await Organization.updateOne({ _id: owner.orgId }, { $set: { plan: "business" } });
+  const supplier = await postSupplier(owner.token).expect(201);
+  const product = await postProduct(owner.token, { sku: "PO-CONCURRENT" }).expect(201);
+  const location = await Location.findOne({ orgId: owner.orgId });
+  const input = purchaseOrderInput(
+    supplier.body.supplier.id,
+    String(location._id),
+    product.body.product.id
+  );
+
+  const responses = await Promise.all(
+    Array.from({ length: 8 }, () => postPurchaseOrder(owner.token, input))
+  );
+  assert.deepEqual(responses.map((response) => response.status), Array(8).fill(201));
+  const numbers = responses.map((response) => response.body.purchaseOrder.poNumber).sort();
+  const year = new Date().getUTCFullYear();
+  assert.deepEqual(numbers, Array.from(
+    { length: 8 },
+    (_, index) => `PO-${year}-${String(index + 1).padStart(4, "0")}`
+  ));
+  assert.ok(responses.every((response) => response.body.purchaseOrder.totalCost === 597));
+  assert.equal(
+    await Counter.findOne({ orgId: owner.orgId, year }).then((counter) => counter.sequence),
+    8
+  );
+
+  const overflow = await postPurchaseOrder(owner.token, {
+    ...input,
+    items: [{
+      productId: product.body.product.id,
+      qtyOrdered: Number.MAX_SAFE_INTEGER,
+      unitCost: 2,
+    }],
+  }).expect(400);
+  assert.equal(overflow.body.error.code, "PURCHASE_ORDER_TOTAL_TOO_LARGE");
+  assert.equal(await PurchaseOrder.countDocuments({ orgId: owner.orgId }), 8);
+  assert.equal(
+    await Counter.findOne({ orgId: owner.orgId, year }).then((counter) => counter.sequence),
+    8
+  );
+});
+
+test("open purchase orders protect referenced suppliers, products, variants and locations", async () => {
+  const owner = await registerOwner();
+  await Organization.updateOne({ _id: owner.orgId }, { $set: { plan: "business" } });
+  const supplier = await postSupplier(owner.token).expect(201);
+  const product = await postProduct(owner.token, {
+    sku: "PO-PROTECTED",
+    hasVariants: true,
+  }).expect(201);
+  const variant = await request(app)
+    .post(`/api/products/${product.body.product.id}/variants`)
+    .set(authorized(owner.token))
+    .send({ sku: "PO-PROTECTED-V1", attributes: { size: "S" } })
+    .expect(201);
+  const location = await request(app)
+    .post("/api/locations")
+    .set(authorized(owner.token))
+    .send({ name: "PO protected warehouse" })
+    .expect(201);
+
+  const created = await postPurchaseOrder(
+    owner.token,
+    purchaseOrderInput(
+      supplier.body.supplier.id,
+      location.body.location.id,
+      product.body.product.id,
+      {
+        items: [{
+          productId: product.body.product.id,
+          variantId: variant.body.variant.id,
+          qtyOrdered: 2,
+          unitCost: 100,
+        }],
+      }
+    )
+  ).expect(201);
+  const orderId = created.body.purchaseOrder.id;
+
+  await request(app)
+    .delete(`/api/suppliers/${supplier.body.supplier.id}`)
+    .set(authorized(owner.token))
+    .expect(409);
+  await request(app)
+    .delete(`/api/products/${product.body.product.id}`)
+    .set(authorized(owner.token))
+    .expect(409);
+  await request(app)
+    .delete(`/api/products/${product.body.product.id}/variants/${variant.body.variant.id}`)
+    .set(authorized(owner.token))
+    .expect(409);
+  await request(app)
+    .patch(`/api/locations/${location.body.location.id}`)
+    .set(authorized(owner.token))
+    .send({ isActive: false })
+    .expect(409);
+  await request(app)
+    .patch(`/api/products/${product.body.product.id}`)
+    .set(authorized(owner.token))
+    .send({ hasVariants: false })
+    .expect(409);
+
+  await request(app)
+    .post(`/api/purchase-orders/${orderId}/cancel`)
+    .set(authorized(owner.token))
+    .expect(200);
+  await request(app)
+    .delete(`/api/products/${product.body.product.id}/variants/${variant.body.variant.id}`)
+    .set(authorized(owner.token))
+    .expect(200);
+  await request(app)
+    .delete(`/api/products/${product.body.product.id}`)
+    .set(authorized(owner.token))
+    .expect(200);
+  await request(app)
+    .delete(`/api/suppliers/${supplier.body.supplier.id}`)
+    .set(authorized(owner.token))
+    .expect(200);
+  await request(app)
+    .patch(`/api/locations/${location.body.location.id}`)
+    .set(authorized(owner.token))
+    .send({ isActive: false })
+    .expect(200);
 });

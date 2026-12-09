@@ -11,6 +11,7 @@ Small businesses need a reliable way to organize products and locations, control
 - Registration, login, session restoration, organization membership, role-based access, and logout.
 - Tenant-scoped products, categories, variants, locations, and zero-initialized stock levels.
 - Tenant-scoped supplier management with role controls, soft archival, product linking, and plan limits.
+- Tenant-scoped purchase-order drafts with atomic numbering, plan gating, cost totals, and send/cancel lifecycle.
 - Transactional stock-in, stock-out, damage, and absolute adjustment operations.
 - Per-organization idempotency protection and stock movement history.
 - Inventory search, filters, pagination, status indicators, and dashboard summaries.
@@ -23,7 +24,7 @@ Small businesses need a reliable way to organize products and locations, control
 | Authentication, organizations, memberships, and RBAC | Implemented |
 | Products, categories, variants, locations, and suppliers | Implemented |
 | Stock operations, movement ledger, inventory summary | Implemented |
-| Purchase orders | Deferred; the route is a placeholder |
+| Purchase orders | Backend implemented; frontend and receiving deferred |
 | Reports | Deferred; the route is a placeholder |
 | Team invitations | Deferred; membership/RBAC exists, invitations do not |
 | Settings | Deferred; organization settings UI is a placeholder |
@@ -53,6 +54,7 @@ The browser sends API requests to the same-origin `/api` path. Vercel routes `/a
 - `Organization`, `User`, and `Membership`: tenants, accounts, and role-bearing membership.
 - `Location`: organization stock locations.
 - `Category`, `Product`, `ProductVariant`, and `Supplier`: tenant-scoped catalog data and supplier references.
+- `PurchaseOrder` and `Counter`: tenant-scoped purchase orders and per-organization yearly number sequences.
 - `StockLevel`: integer quantities per organization, location, product, and optional variant.
 - `StockLog`: movement type, signed quantity delta, before/after balances, reason/reference, actor, and idempotency metadata.
 
@@ -121,6 +123,7 @@ All application APIs are under `/api`.
 - `/api/auth/*`: registration, login, refresh, logout, and session operations.
 - `/api/organizations/*`: organization and membership context.
 - `/api/products`, `/api/categories`, `/api/locations`, `/api/suppliers`: tenant-scoped catalog and supplier operations.
+- `/api/purchase-orders`: tenant-scoped purchase-order listing, detail, draft create/edit, send, and cancel.
 - `/api/inventory`, `/api/dashboard/summary`: stock records and dashboard metrics.
 - `/api/stock/restock`, `/api/stock/sell`, `/api/stock/adjust`, `/api/stock/damage`: transactional stock mutations.
 - `/api/stock/movements`, `/api/stock/movements/:id`: tenant-scoped read-only movement history.
@@ -130,6 +133,13 @@ Request schemas are validated server-side. Product/catalog management and stock 
 Owners and managers can create, edit, and archive suppliers; staff can read them.
 Free organizations can have up to five active suppliers; Pro and Business plans
 have no supplier cap. Suppliers linked to active products cannot be archived.
+Purchase orders are available as read-only data on Free and writable on Pro and
+Business. Owners/managers can create and edit drafts, send drafts, and cancel
+draft or sent orders; staff can read orders but cannot see unit costs or totals.
+Numbers use `PO-YYYY-NNNN` with a UTC calendar year and an atomic per-organization
+sequence. Totals are calculated by the API in integer paise. This phase does not
+receive orders or change stock; open orders protect their referenced supplier,
+location, product, and variant from archival/deactivation.
 
 ## Testing and quality checks
 

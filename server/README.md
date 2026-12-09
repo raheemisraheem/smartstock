@@ -42,6 +42,12 @@ is not, to support local HTTP development. The cookie is `SameSite=Lax` and scop
 | `PATCH` | `/api/suppliers/:id` | Update supplier contact and lead-time details. Owner/manager only. |
 | `DELETE` | `/api/suppliers/:id` | Soft-archive a supplier. Owner/manager only; blocked while an active product references it. |
 | `GET` | `/api/products?supplierId=:id` | Filter active products by an active supplier in the same organization. |
+| `GET` | `/api/purchase-orders` | Search and paginate tenant purchase orders; optional `status`, `search`, `page`, and `limit`. |
+| `GET` | `/api/purchase-orders/:id` | Read a tenant purchase order. Staff cannot view unit costs or totals. |
+| `POST` | `/api/purchase-orders` | Create a draft on Pro/Business. Body: `{ "supplierId": "<id>", "locationId": "<id>", "items": [{ "productId": "<id>", "variantId": "<optional id>", "qtyOrdered": 1, "unitCost": 100 }] }`; a variant ID is required for variant-tracked products. Costs are integer paise and totals are server-calculated. |
+| `PATCH` | `/api/purchase-orders/:id` | Edit supplier, location, or full item list while the order is a draft. |
+| `POST` | `/api/purchase-orders/:id/send` | Transition a draft to sent. |
+| `POST` | `/api/purchase-orders/:id/cancel` | Cancel a draft or sent order. |
 | `GET` | `/api/health` | Report API and MongoDB connection status. |
 
 Validation errors return `400`; invalid credentials and invalid/expired tokens return
@@ -51,6 +57,15 @@ Validation errors return `400`; invalid credentials and invalid/expired tokens r
 Supplier records are organization-scoped. Optional contact fields are `contactName`,
 `email`, `phone`, `gstin`, and `address`; `leadTimeDays` defaults to zero. Supplier
 archival sets `isActive` to false and retains the record.
+
+Purchase orders are organization-scoped. Free organizations can read but cannot
+write purchase orders; Pro and Business organizations may create and update drafts.
+Owners/managers may write, while staff are read-only and do not receive unit costs
+or totals. Numbers use an atomic organization/year counter and the UTC calendar
+year in `PO-YYYY-NNNN`. Each item starts with `qtyReceived: 0`; this phase has no
+receiving or stock mutation. Only draft-to-sent and draft/sent-to-cancelled
+transitions are supported. Open orders prevent referenced suppliers, locations,
+products, and variants from being archived or deactivated.
 
 ## Run
 

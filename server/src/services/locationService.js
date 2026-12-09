@@ -2,6 +2,7 @@ import Location from "../models/Location.js";
 import Organization from "../models/Organization.js";
 import Product from "../models/Product.js";
 import ProductVariant from "../models/ProductVariant.js";
+import PurchaseOrder from "../models/PurchaseOrder.js";
 import StockLevel from "../models/StockLevel.js";
 import { getInventoryLimits } from "../config/inventoryPlans.js";
 import { AppError } from "../utils/AppError.js";
@@ -192,6 +193,18 @@ export async function updateLocation(orgId, locationId, input) {
 
     const deactivating = input.isActive === false && location.isActive;
     if (deactivating) {
+      const linkedPurchaseOrder = await PurchaseOrder.exists({
+        orgId: toObjectId(orgId),
+        locationId: location._id,
+        status: { $in: ["draft", "sent"] },
+      }).session(session);
+      if (linkedPurchaseOrder) {
+        throw new AppError(
+          409,
+          "LOCATION_IN_PURCHASE_ORDER",
+          "Cancel open purchase orders before deactivating this location"
+        );
+      }
       const hasStock = await StockLevel.exists({
         orgId,
         locationId: location._id,
