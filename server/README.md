@@ -48,6 +48,7 @@ is not, to support local HTTP development. The cookie is `SameSite=Lax` and scop
 | `PATCH` | `/api/purchase-orders/:id` | Edit supplier, location, or full item list while the order is a draft. |
 | `POST` | `/api/purchase-orders/:id/send` | Transition a draft to sent. |
 | `POST` | `/api/purchase-orders/:id/cancel` | Cancel a draft or sent order. |
+| `POST` | `/api/purchase-orders/:id/receive` | Record a partial or full receipt. Owner/manager and Pro/Business only. Body: `{ "idempotencyKey": "<UUID>", "items": [{ "itemId": "<PO item id>", "quantity": 1 }] }`. Each PO item may occur once per request; quantities must be positive safe integers and cannot exceed its remaining ordered quantity. Identical retries return the original receipt; reusing a key with a different payload returns `409 IDEMPOTENCY_KEY_REUSED`. |
 | `GET` | `/api/health` | Report API and MongoDB connection status. |
 
 Validation errors return `400`; invalid credentials and invalid/expired tokens return
@@ -59,13 +60,23 @@ Supplier records are organization-scoped. Optional contact fields are `contactNa
 archival sets `isActive` to false and retains the record.
 
 Purchase orders are organization-scoped. Free organizations can read but cannot
-write purchase orders; Pro and Business organizations may create and update drafts.
-Owners/managers may write, while staff are read-only and do not receive unit costs
-or totals. Numbers use an atomic organization/year counter and the UTC calendar
-year in `PO-YYYY-NNNN`. Each item starts with `qtyReceived: 0`; this phase has no
-receiving or stock mutation. Only draft-to-sent and draft/sent-to-cancelled
-transitions are supported. Open orders prevent referenced suppliers, locations,
-products, and variants from being archived or deactivated.
+write purchase orders; Pro and Business organizations may create and update drafts
+and receive orders. Owners/managers may write, while staff are read-only and do not
+receive unit costs or totals. Numbers use an atomic organization/year counter and
+the UTC calendar year in `PO-YYYY-NNNN`. Items have stable IDs and start with
+`qtyReceived: 0`. Receiving a sent or partially received order updates its received
+quantities, status (`partially_received` or `received`), stock level, immutable
+stock log, and receipt record atomically. Idempotency keys are organization-scoped;
+identical retries return the original receipt without changing stock again.
+An authorized replay of an existing key and identical payload remains available
+after a plan downgrade; a new receipt request is blocked while the organization is
+on the Free plan.
+Draft orders can be sent; draft/sent orders can be cancelled before any receiving.
+Each successful receipt moves the order to `partially_received` or `received`,
+depending on whether any ordered quantity remains. Draft, cancelled, and received
+orders cannot accept new receipts. Partially received orders cannot be cancelled
+and continue to protect referenced suppliers, locations, products, and variants
+from archival or deactivation.
 
 ## Run
 

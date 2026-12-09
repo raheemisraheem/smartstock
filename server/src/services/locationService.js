@@ -196,7 +196,7 @@ export async function updateLocation(orgId, locationId, input) {
       const linkedPurchaseOrder = await PurchaseOrder.exists({
         orgId: toObjectId(orgId),
         locationId: location._id,
-        status: { $in: ["draft", "sent"] },
+        status: { $in: ["draft", "sent", "partially_received"] },
       }).session(session);
       if (linkedPurchaseOrder) {
         throw new AppError(

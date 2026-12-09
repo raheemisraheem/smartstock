@@ -141,7 +141,7 @@ export async function archiveSupplier(orgId, supplierId) {
     const linkedPurchaseOrder = await PurchaseOrder.exists({
       orgId: toObjectId(orgId),
       supplierId: supplier._id,
-      status: { $in: ["draft", "sent"] },
+      status: { $in: ["draft", "sent", "partially_received"] },
     }).session(session);
     if (linkedPurchaseOrder) {
       throw new AppError(

@@ -388,7 +388,7 @@ export async function updateProduct(orgId, productId, input, canViewCosts) {
         const linkedPurchaseOrder = await PurchaseOrder.exists({
           orgId: toObjectId(orgId),
           "items.productId": product._id,
-          status: { $in: ["draft", "sent"] },
+          status: { $in: ["draft", "sent", "partially_received"] },
         }).session(session);
         if (linkedPurchaseOrder) {
           throw new AppError(
@@ -439,7 +439,7 @@ export async function archiveProduct(orgId, productId) {
     const linkedPurchaseOrder = await PurchaseOrder.exists({
       orgId: toObjectId(orgId),
       "items.productId": product._id,
-      status: { $in: ["draft", "sent"] },
+      status: { $in: ["draft", "sent", "partially_received"] },
     }).session(session);
     if (linkedPurchaseOrder) {
       throw new AppError(
@@ -581,7 +581,7 @@ export async function archiveVariant(orgId, productId, variantId) {
     const linkedPurchaseOrder = await PurchaseOrder.exists({
       orgId: toObjectId(orgId),
       "items.variantId": variant._id,
-      status: { $in: ["draft", "sent"] },
+      status: { $in: ["draft", "sent", "partially_received"] },
     }).session(session);
     if (linkedPurchaseOrder) {
       throw new AppError(

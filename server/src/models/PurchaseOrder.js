@@ -2,49 +2,61 @@ import mongoose from "mongoose";
 
 const safeInteger = (value) => Number.isSafeInteger(value);
 
-const purchaseOrderItemSchema = new mongoose.Schema(
-  {
-    productId: {
-      type: mongoose.Schema.Types.ObjectId,
-      ref: "Product",
-      required: true,
-    },
-    variantId: {
-      type: mongoose.Schema.Types.ObjectId,
-      ref: "ProductVariant",
-      default: null,
-    },
-    qtyOrdered: {
-      type: Number,
-      min: 1,
-      required: true,
-      validate: {
-        validator: (value) => safeInteger(value) && value > 0,
-        message: "Ordered quantity must be a positive safe integer",
+const purchaseOrderItemSchema = new mongoose.Schema({
+  productId: {
+    type: mongoose.Schema.Types.ObjectId,
+    ref: "Product",
+    required: true,
+  },
+  variantId: {
+    type: mongoose.Schema.Types.ObjectId,
+    ref: "ProductVariant",
+    default: null,
+  },
+  qtyOrdered: {
+    type: Number,
+    min: 1,
+    required: true,
+    validate: {
+      validator: function (value) {
+        return (
+          safeInteger(value) &&
+          value > 0 &&
+          safeInteger(this.qtyReceived) &&
+          this.qtyReceived >= 0 &&
+          this.qtyReceived <= value
+        );
       },
-    },
-    qtyReceived: {
-      type: Number,
-      min: 0,
-      default: 0,
-      required: true,
-      validate: {
-        validator: (value) => safeInteger(value) && value >= 0,
-        message: "Received quantity must be a non-negative safe integer",
-      },
-    },
-    unitCost: {
-      type: Number,
-      min: 0,
-      required: true,
-      validate: {
-        validator: (value) => safeInteger(value) && value >= 0,
-        message: "Unit cost must be a non-negative integer paise value",
-      },
+      message: "Ordered quantity must be a positive safe integer at least as large as received quantity",
     },
   },
-  { _id: false }
-);
+  qtyReceived: {
+    type: Number,
+    min: 0,
+    default: 0,
+    required: true,
+    validate: {
+      validator: function (value) {
+        return (
+          safeInteger(value) &&
+          value >= 0 &&
+          safeInteger(this.qtyOrdered) &&
+          value <= this.qtyOrdered
+        );
+      },
+      message: "Received quantity must be a non-negative safe integer no greater than ordered quantity",
+    },
+  },
+  unitCost: {
+    type: Number,
+    min: 0,
+    required: true,
+    validate: {
+      validator: (value) => safeInteger(value) && value >= 0,
+      message: "Unit cost must be a non-negative integer paise value",
+    },
+  },
+});
 
 const purchaseOrderSchema = new mongoose.Schema(
   {
@@ -71,7 +83,7 @@ const purchaseOrderSchema = new mongoose.Schema(
     },
     status: {
       type: String,
-      enum: ["draft", "sent", "cancelled"],
+      enum: ["draft", "sent", "partially_received", "received", "cancelled"],
       default: "draft",
       required: true,
     },

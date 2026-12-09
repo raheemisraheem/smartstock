@@ -5,6 +5,7 @@ import {
   getPurchaseOrderController,
   listPurchaseOrdersController,
   markPurchaseOrderSentController,
+  receivePurchaseOrderController,
   updateDraftPurchaseOrderController,
 } from "../controllers/purchaseOrderController.js";
 import { authenticate } from "../middleware/authenticate.js";
@@ -13,6 +14,7 @@ import {
   createPurchaseOrderSchema,
   purchaseOrderIdParamsSchema,
   purchaseOrderListQuerySchema,
+  receivePurchaseOrderSchema,
   updatePurchaseOrderSchema,
 } from "../validators/purchaseOrderValidators.js";
 import { validateBody, validateParams, validateQuery } from "../validators/validate.js";
@@ -47,6 +49,13 @@ router.post(
   purchaseOrderManagers,
   validateParams(purchaseOrderIdParamsSchema),
   cancelPurchaseOrderController
+);
+router.post(
+  "/:id/receive",
+  purchaseOrderManagers,
+  validateParams(purchaseOrderIdParamsSchema),
+  validateBody(receivePurchaseOrderSchema),
+  receivePurchaseOrderController
 );
 
 export default router;

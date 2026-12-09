@@ -4,6 +4,7 @@ import {
   getPurchaseOrder,
   listPurchaseOrders,
   markPurchaseOrderSent,
+  receivePurchaseOrder,
   updateDraftPurchaseOrder,
 } from "../services/purchaseOrderService.js";
 import { asyncHandler } from "../utils/asyncHandler.js";
@@ -70,4 +71,14 @@ export const cancelPurchaseOrderController = asyncHandler(async (req, res) => {
       canViewCosts(req)
     )
   );
+});
+
+export const receivePurchaseOrderController = asyncHandler(async (req, res) => {
+  const result = await receivePurchaseOrder(
+    req.auth.orgId,
+    req.auth.userId,
+    req.validatedParams.id,
+    req.body
+  );
+  return res.json(result);
 });

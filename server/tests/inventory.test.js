@@ -13,6 +13,7 @@ process.env.CLIENT_URL = "http://localhost:5173";
 let replSet;
 let app;
 let createApplication;
+let receivePurchaseOrderService;
 let User;
 let Organization;
 let Membership;
@@ -23,6 +24,7 @@ let Product;
 let ProductVariant;
 let Supplier;
 let PurchaseOrder;
+let PurchaseOrderReceipt;
 let Counter;
 let StockLevel;
 let StockLog;
@@ -34,6 +36,7 @@ before(async () => {
   process.env.MONGODB_URI = replSet.getUri();
 
   ({ createApp: createApplication } = await import("../src/app.js"));
+  ({ receivePurchaseOrder: receivePurchaseOrderService } = await import("../src/services/purchaseOrderService.js"));
   ({ default: User } = await import("../src/models/User.js"));
   ({ default: Organization } = await import("../src/models/Organization.js"));
   ({ default: Membership } = await import("../src/models/Membership.js"));
@@ -44,6 +47,7 @@ before(async () => {
   ({ default: ProductVariant } = await import("../src/models/ProductVariant.js"));
   ({ default: Supplier } = await import("../src/models/Supplier.js"));
   ({ default: PurchaseOrder } = await import("../src/models/PurchaseOrder.js"));
+  ({ default: PurchaseOrderReceipt } = await import("../src/models/PurchaseOrderReceipt.js"));
   ({ default: Counter } = await import("../src/models/Counter.js"));
   ({ default: StockLevel } = await import("../src/models/StockLevel.js"));
   ({ default: StockLog } = await import("../src/models/StockLog.js"));
@@ -60,6 +64,7 @@ before(async () => {
     ProductVariant.init(),
     Supplier.init(),
     PurchaseOrder.init(),
+    PurchaseOrderReceipt.init(),
     Counter.init(),
     StockLevel.init(),
     StockLog.init(),
@@ -79,6 +84,7 @@ beforeEach(async () => {
     ProductVariant.deleteMany({}),
     Supplier.deleteMany({}),
     PurchaseOrder.deleteMany({}),
+    PurchaseOrderReceipt.deleteMany({}),
     Counter.deleteMany({}),
     StockLevel.deleteMany({}),
     StockLog.deleteMany({}),
@@ -171,6 +177,13 @@ function purchaseOrderInput(supplierId, locationId, productId, overrides = {}) {
 function postPurchaseOrder(token, input) {
   return request(app)
     .post("/api/purchase-orders")
+    .set(authorized(token))
+    .send(input);
+}
+
+function receivePurchaseOrder(token, purchaseOrderId, input) {
+  return request(app)
+    .post(`/api/purchase-orders/${purchaseOrderId}/receive`)
     .set(authorized(token))
     .send(input);
 }
@@ -1167,6 +1180,10 @@ test("purchase orders support draft edits, tenant-scoped listing and valid lifec
     .expect(200);
   assert.equal(cancelled.body.purchaseOrder.status, "cancelled");
   assert.ok(cancelled.body.purchaseOrder.cancelledAt);
+  await receivePurchaseOrder(owner.token, order.id, {
+    idempotencyKey: randomUUID(),
+    items: [{ itemId: sent.body.purchaseOrder.items[0].id, quantity: 1 }],
+  }).expect(409);
   await request(app)
     .post(`/api/purchase-orders/${order.id}/cancel`)
     .set(authorized(owner.token))
@@ -1185,6 +1202,414 @@ test("purchase orders support draft edits, tenant-scoped listing and valid lifec
     .delete(`/api/purchase-orders/${order.id}`)
     .set(authorized(owner.token))
     .expect(404);
+});
+
+test("purchase order item model rejects received quantity above ordered quantity", async () => {
+  const owner = await registerOwner();
+  await Organization.updateOne({ _id: owner.orgId }, { $set: { plan: "pro" } });
+  const supplier = await postSupplier(owner.token).expect(201);
+  const product = await postProduct(owner.token, { sku: "PO-ITEM-VALIDATION" }).expect(201);
+  const location = await Location.findOne({ orgId: owner.orgId });
+  const created = await postPurchaseOrder(
+    owner.token,
+    purchaseOrderInput(
+      supplier.body.supplier.id,
+      String(location._id),
+      product.body.product.id
+    )
+  ).expect(201);
+  const purchaseOrder = await PurchaseOrder.findById(created.body.purchaseOrder.id);
+  purchaseOrder.items[0].qtyReceived = purchaseOrder.items[0].qtyOrdered + 1;
+
+  await assert.rejects(
+    () => purchaseOrder.validate(),
+    (error) =>
+      error instanceof mongoose.Error.ValidationError &&
+      Object.values(error.errors).some((validationError) =>
+        validationError.path.endsWith("qtyReceived")
+      )
+  );
+
+  const partiallyReceivedOrder = await PurchaseOrder.findById(created.body.purchaseOrder.id);
+  partiallyReceivedOrder.items[0].qtyReceived = 2;
+  await partiallyReceivedOrder.save();
+  const reducedOrder = await PurchaseOrder.findById(created.body.purchaseOrder.id);
+  reducedOrder.items[0].qtyOrdered = 1;
+  await assert.rejects(
+    () => reducedOrder.save(),
+    (error) =>
+      error instanceof mongoose.Error.ValidationError &&
+      Object.values(error.errors).some((validationError) =>
+        validationError.path.endsWith("qtyOrdered")
+      )
+  );
+});
+
+test("purchase order receiving supports partial and full receipts with idempotent retries", async () => {
+  const owner = await registerOwner();
+  await Organization.updateOne({ _id: owner.orgId }, { $set: { plan: "pro" } });
+  const supplier = await postSupplier(owner.token).expect(201);
+  const product = await postProduct(owner.token, { sku: "PO-RECEIVING" }).expect(201);
+  const location = await Location.findOne({ orgId: owner.orgId });
+  const created = await postPurchaseOrder(
+    owner.token,
+    purchaseOrderInput(
+      supplier.body.supplier.id,
+      String(location._id),
+      product.body.product.id,
+      {
+        items: [
+          { productId: product.body.product.id, qtyOrdered: 3, unitCost: 199 },
+          { productId: product.body.product.id, qtyOrdered: 2, unitCost: 301 },
+        ],
+      }
+    )
+  ).expect(201);
+  const orderId = created.body.purchaseOrder.id;
+  const [firstItem, secondItem] = created.body.purchaseOrder.items;
+  assert.notEqual(firstItem.id, secondItem.id);
+  assert.match(firstItem.id, /^[a-f\d]{24}$/i);
+  await receivePurchaseOrder(owner.token, orderId, {
+    idempotencyKey: randomUUID(),
+    items: [{ itemId: firstItem.id, quantity: 1 }],
+  }).expect(409);
+  await request(app)
+    .post(`/api/purchase-orders/${orderId}/send`)
+    .set(authorized(owner.token))
+    .expect(200);
+
+  const idempotencyKey = randomUUID();
+  const firstReceiptInput = {
+    idempotencyKey,
+    items: [{ itemId: firstItem.id, quantity: 1 }],
+  };
+  const partial = await receivePurchaseOrder(owner.token, orderId, firstReceiptInput).expect(200);
+  assert.equal(partial.body.purchaseOrder.status, "partially_received");
+  assert.equal(partial.body.purchaseOrder.items[0].qtyReceived, 1);
+  assert.equal(partial.body.receipt.items[0].quantity, 1);
+  assert.equal(partial.body.receipt.performedBy, owner.userId);
+  assert.equal(partial.body.idempotent, false);
+  const receiptLog = await StockLog.findOne({
+    orgId: owner.orgId,
+    referenceNumber: created.body.purchaseOrder.poNumber,
+  }).lean();
+  assert.equal(String(receiptLog.performedBy), owner.userId);
+  const partialFilterBeforeCompletion = await request(app)
+    .get("/api/purchase-orders?status=partially_received")
+    .set(authorized(owner.token))
+    .expect(200);
+  assert.equal(partialFilterBeforeCompletion.body.pagination.total, 1);
+
+  const retry = await receivePurchaseOrder(owner.token, orderId, firstReceiptInput).expect(200);
+  assert.equal(retry.body.idempotent, true);
+  assert.equal(retry.body.receipt.id, partial.body.receipt.id);
+  assert.equal(await PurchaseOrderReceipt.countDocuments({ orgId: owner.orgId }), 1);
+  assert.equal(await StockLog.countDocuments({ orgId: owner.orgId }), 1);
+  await receivePurchaseOrder(owner.token, orderId, {
+    idempotencyKey,
+    items: [{ itemId: firstItem.id, quantity: 2 }],
+  }).expect(409);
+  await receivePurchaseOrder(owner.token, orderId, {
+    idempotencyKey: randomUUID(),
+    items: [{ itemId: firstItem.id, quantity: 3 }],
+  }).expect(409);
+  await request(app)
+    .post(`/api/purchase-orders/${orderId}/cancel`)
+    .set(authorized(owner.token))
+    .expect(409);
+
+  const completedInput = {
+    idempotencyKey: randomUUID(),
+    items: [
+      { itemId: firstItem.id, quantity: 2 },
+      { itemId: secondItem.id, quantity: 2 },
+    ],
+  };
+  const completed = await receivePurchaseOrder(owner.token, orderId, completedInput).expect(200);
+  assert.equal(completed.body.purchaseOrder.status, "received");
+  assert.deepEqual(completed.body.purchaseOrder.items.map((item) => item.qtyReceived), [3, 2]);
+  const completedRetry = await receivePurchaseOrder(owner.token, orderId, completedInput).expect(200);
+  assert.equal(completedRetry.body.idempotent, true);
+  assert.equal(completedRetry.body.receipt.id, completed.body.receipt.id);
+  assert.equal(
+    await StockLevel.findOne({
+      orgId: owner.orgId,
+      locationId: location._id,
+      productId: product.body.product.id,
+      variantId: null,
+    }).then((stock) => stock.quantity),
+    5
+  );
+  assert.equal(await StockLog.countDocuments({ orgId: owner.orgId }), 3);
+  await receivePurchaseOrder(owner.token, orderId, {
+    idempotencyKey: randomUUID(),
+    items: [{ itemId: firstItem.id, quantity: 1 }],
+  }).expect(409);
+
+  const receivedFilter = await request(app)
+    .get("/api/purchase-orders?status=received")
+    .set(authorized(owner.token))
+    .expect(200);
+  assert.equal(receivedFilter.body.pagination.total, 1);
+  const partialFilter = await request(app)
+    .get("/api/purchase-orders?status=partially_received")
+    .set(authorized(owner.token))
+    .expect(200);
+  assert.equal(partialFilter.body.pagination.total, 0);
+});
+
+test("purchase order receiving serializes concurrent requests and rolls back failed receipts", async () => {
+  const owner = await registerOwner();
+  await Organization.updateOne({ _id: owner.orgId }, { $set: { plan: "business" } });
+  const supplier = await postSupplier(owner.token).expect(201);
+  const firstProduct = await postProduct(owner.token, { sku: "PO-RACE" }).expect(201);
+  const location = await Location.findOne({ orgId: owner.orgId });
+  const raceOrder = await postPurchaseOrder(
+    owner.token,
+    purchaseOrderInput(supplier.body.supplier.id, String(location._id), firstProduct.body.product.id)
+  ).expect(201);
+  const raceOrderId = raceOrder.body.purchaseOrder.id;
+  const raceItemId = raceOrder.body.purchaseOrder.items[0].id;
+  await request(app)
+    .post(`/api/purchase-orders/${raceOrderId}/send`)
+    .set(authorized(owner.token))
+    .expect(200);
+
+  const concurrent = await Promise.all([
+    receivePurchaseOrder(owner.token, raceOrderId, {
+      idempotencyKey: randomUUID(),
+      items: [{ itemId: raceItemId, quantity: 2 }],
+    }),
+    receivePurchaseOrder(owner.token, raceOrderId, {
+      idempotencyKey: randomUUID(),
+      items: [{ itemId: raceItemId, quantity: 2 }],
+    }),
+  ]);
+  assert.deepEqual(concurrent.map((response) => response.status).sort(), [200, 409]);
+  assert.equal(
+    await StockLevel.findOne({
+      orgId: owner.orgId,
+      locationId: location._id,
+      productId: firstProduct.body.product.id,
+      variantId: null,
+    }).then((stock) => stock.quantity),
+    2
+  );
+
+  const rollbackFirst = await postProduct(owner.token, { sku: "PO-ROLLBACK-A" }).expect(201);
+  const rollbackSecond = await postProduct(owner.token, { sku: "PO-ROLLBACK-B" }).expect(201);
+  const rollbackOrder = await postPurchaseOrder(
+    owner.token,
+    purchaseOrderInput(
+      supplier.body.supplier.id,
+      String(location._id),
+      rollbackFirst.body.product.id,
+      {
+        items: [
+          { productId: rollbackFirst.body.product.id, qtyOrdered: 2, unitCost: 10 },
+          { productId: rollbackSecond.body.product.id, qtyOrdered: 2, unitCost: 10 },
+        ],
+      }
+    )
+  ).expect(201);
+  const rollbackOrderId = rollbackOrder.body.purchaseOrder.id;
+  const rollbackItems = rollbackOrder.body.purchaseOrder.items;
+  await request(app)
+    .post(`/api/purchase-orders/${rollbackOrderId}/send`)
+    .set(authorized(owner.token))
+    .expect(200);
+  await StockLevel.deleteOne({
+    orgId: owner.orgId,
+    locationId: location._id,
+    productId: rollbackSecond.body.product.id,
+    variantId: null,
+  });
+
+  await receivePurchaseOrder(owner.token, rollbackOrderId, {
+    idempotencyKey: randomUUID(),
+    items: rollbackItems.map((item) => ({ itemId: item.id, quantity: 1 })),
+  }).expect(409);
+  assert.equal(
+    await StockLevel.findOne({
+      orgId: owner.orgId,
+      locationId: location._id,
+      productId: rollbackFirst.body.product.id,
+      variantId: null,
+    }).then((stock) => stock.quantity),
+    0
+  );
+  assert.equal(
+    await StockLog.countDocuments({ orgId: owner.orgId, referenceNumber: rollbackOrder.body.purchaseOrder.poNumber }),
+    0
+  );
+  assert.equal(
+    await PurchaseOrderReceipt.countDocuments({ orgId: owner.orgId, purchaseOrderId: rollbackOrderId }),
+    0
+  );
+  const rolledBackOrder = await PurchaseOrder.findById(rollbackOrderId).lean();
+  assert.equal(rolledBackOrder.status, "sent");
+  assert.deepEqual(rolledBackOrder.items.map((item) => item.qtyReceived), [0, 0]);
+});
+
+test("purchase order receiving enforces permissions, tenant scope, validation and legacy item IDs", async () => {
+  const owner = await registerOwner();
+  await Organization.updateOne({ _id: owner.orgId }, { $set: { plan: "business" } });
+  const supplier = await postSupplier(owner.token).expect(201);
+  const product = await postProduct(owner.token, { sku: "PO-LEGACY" }).expect(201);
+  const location = await Location.findOne({ orgId: owner.orgId });
+  const order = await postPurchaseOrder(
+    owner.token,
+    purchaseOrderInput(supplier.body.supplier.id, String(location._id), product.body.product.id)
+  ).expect(201);
+  const orderId = order.body.purchaseOrder.id;
+  await request(app)
+    .post(`/api/purchase-orders/${orderId}/send`)
+    .set(authorized(owner.token))
+    .expect(200);
+  const legacyDocument = await PurchaseOrder.collection.findOne({
+    _id: new mongoose.Types.ObjectId(orderId),
+  });
+  legacyDocument.items = legacyDocument.items.map(({ _id, ...item }) => item);
+  await PurchaseOrder.collection.replaceOne(
+    { _id: legacyDocument._id },
+    legacyDocument
+  );
+
+  const detail = await request(app)
+    .get(`/api/purchase-orders/${orderId}`)
+    .set(authorized(owner.token))
+    .expect(200);
+  const legacyItemId = detail.body.purchaseOrder.items[0].id;
+  const repeatedDetail = await request(app)
+    .get(`/api/purchase-orders/${orderId}`)
+    .set(authorized(owner.token))
+    .expect(200);
+  assert.equal(repeatedDetail.body.purchaseOrder.items[0].id, legacyItemId);
+
+  await assert.rejects(
+    () => receivePurchaseOrderService(owner.orgId, owner.userId, orderId, {
+      idempotencyKey: randomUUID(),
+      items: [
+        { itemId: "abcdefabcdefabcdefabcdef", quantity: 1 },
+        { itemId: "ABCDEFABCDEFABCDEFABCDEF", quantity: 1 },
+      ],
+    }),
+    (error) =>
+      error.status === 400 &&
+      error.code === "DUPLICATE_PURCHASE_ORDER_ITEM"
+  );
+
+  const staff = await createStaffMember(owner);
+  await receivePurchaseOrder(staff.token, orderId, {
+    idempotencyKey: randomUUID(),
+    items: [{ itemId: legacyItemId, quantity: 1 }],
+  }).expect(403);
+
+  const legacyReceiptInput = {
+    idempotencyKey: randomUUID(),
+    items: [{ itemId: legacyItemId, quantity: 1 }],
+  };
+  const initialReceipt = await receivePurchaseOrder(
+    owner.token,
+    orderId,
+    legacyReceiptInput
+  ).expect(200);
+  await Organization.updateOne({ _id: owner.orgId }, { $set: { plan: "free" } });
+  const replayedReceipt = await receivePurchaseOrder(
+    owner.token,
+    orderId,
+    legacyReceiptInput
+  ).expect(200);
+  assert.equal(replayedReceipt.body.idempotent, true);
+  assert.equal(replayedReceipt.body.receipt.id, initialReceipt.body.receipt.id);
+  await receivePurchaseOrder(owner.token, orderId, {
+    idempotencyKey: randomUUID(),
+    items: [{ itemId: legacyItemId, quantity: 1 }],
+  }).expect(403);
+  await Organization.updateOne({ _id: owner.orgId }, { $set: { plan: "business" } });
+
+  const otherTenant = await createOtherOrganization(owner);
+  await Organization.updateOne({ _id: otherTenant.id }, { $set: { plan: "pro" } });
+  const foreignSupplier = await postSupplier(otherTenant.token).expect(201);
+  const foreignProduct = await postProduct(otherTenant.token, { sku: "PO-LEGACY-FOREIGN" }).expect(201);
+  const foreignLocation = await Location.findOne({ orgId: otherTenant.id });
+  const foreignOrder = await postPurchaseOrder(
+    otherTenant.token,
+    purchaseOrderInput(
+      foreignSupplier.body.supplier.id,
+      String(foreignLocation._id),
+      foreignProduct.body.product.id
+    )
+  ).expect(201);
+  await receivePurchaseOrder(owner.token, foreignOrder.body.purchaseOrder.id, {
+    idempotencyKey: randomUUID(),
+    items: [{ itemId: foreignOrder.body.purchaseOrder.items[0].id, quantity: 1 }],
+  }).expect(404);
+
+  await receivePurchaseOrder(owner.token, orderId, {
+    idempotencyKey: randomUUID(),
+    items: [
+      { itemId: legacyItemId, quantity: 1 },
+      { itemId: legacyItemId, quantity: 1 },
+    ],
+  }).expect(400);
+  await receivePurchaseOrder(owner.token, orderId, {
+    idempotencyKey: randomUUID(),
+    items: [{ itemId: legacyItemId, quantity: Number.MAX_SAFE_INTEGER + 1 }],
+  }).expect(400);
+  await receivePurchaseOrder(owner.token, orderId, {
+    idempotencyKey: randomUUID(),
+    items: [{ itemId: legacyItemId, quantity: 0 }],
+  }).expect(400);
+
+  const received = await receivePurchaseOrder(owner.token, orderId, {
+    idempotencyKey: randomUUID(),
+    items: [{ itemId: legacyItemId, quantity: 1 }],
+  }).expect(200);
+  assert.equal(received.body.purchaseOrder.status, "partially_received");
+  assert.equal(received.body.purchaseOrder.items[0].id, legacyItemId);
+  const storedAfterReceipt = await PurchaseOrder.collection.findOne({
+    _id: new mongoose.Types.ObjectId(orderId),
+  });
+  assert.equal(String(storedAfterReceipt.items[0]._id), legacyItemId);
+});
+
+test("partially received purchase orders remain protected from archival and cancellation", async () => {
+  const owner = await registerOwner();
+  await Organization.updateOne({ _id: owner.orgId }, { $set: { plan: "pro" } });
+  const supplier = await postSupplier(owner.token).expect(201);
+  const product = await postProduct(owner.token, { sku: "PO-PARTIAL-PROTECTION" }).expect(201);
+  const location = await Location.findOne({ orgId: owner.orgId });
+  const order = await postPurchaseOrder(
+    owner.token,
+    purchaseOrderInput(supplier.body.supplier.id, String(location._id), product.body.product.id)
+  ).expect(201);
+  await request(app)
+    .post(`/api/purchase-orders/${order.body.purchaseOrder.id}/send`)
+    .set(authorized(owner.token))
+    .expect(200);
+  await receivePurchaseOrder(owner.token, order.body.purchaseOrder.id, {
+    idempotencyKey: randomUUID(),
+    items: [{ itemId: order.body.purchaseOrder.items[0].id, quantity: 1 }],
+  }).expect(200);
+
+  await request(app)
+    .post(`/api/purchase-orders/${order.body.purchaseOrder.id}/cancel`)
+    .set(authorized(owner.token))
+    .expect(409);
+  await request(app)
+    .delete(`/api/suppliers/${supplier.body.supplier.id}`)
+    .set(authorized(owner.token))
+    .expect(409);
+  await request(app)
+    .delete(`/api/products/${product.body.product.id}`)
+    .set(authorized(owner.token))
+    .expect(409);
+  await request(app)
+    .patch(`/api/locations/${location._id}`)
+    .set(authorized(owner.token))
+    .send({ isActive: false })
+    .expect(409);
 });
 
 test("purchase orders are Free-plan view-only and staff cannot write or view costs", async () => {
@@ -1285,7 +1710,7 @@ test("purchase order references, variants and strict validation are tenant-scope
     items: [{ ...validInput.items[0], qtyOrdered: 0 }],
   }).expect(400);
   await request(app)
-    .get("/api/purchase-orders?status=received")
+    .get("/api/purchase-orders?status=in_transit")
     .set(authorized(owner.token))
     .expect(400);
 

@@ -39,14 +39,14 @@ export class MongoRateLimitStore {
       const activeRecord = await RateLimitBucket.findOneAndUpdate(
         { _id, namespace: this.namespace, resetTime: { $gt: now } },
         { $inc: { totalHits: 1 } },
-        { new: true, lean: true }
+        { returnDocument: "after", lean: true }
       );
       if (activeRecord) return this.toRateLimitInfo(activeRecord);
 
       const expiredRecord = await RateLimitBucket.findOneAndUpdate(
         { _id, namespace: this.namespace, resetTime: { $lte: now } },
         { $set: { totalHits: 1, resetTime, expiresAt: resetTime } },
-        { new: true, lean: true }
+        { returnDocument: "after", lean: true }
       );
       if (expiredRecord) return this.toRateLimitInfo(expiredRecord);
 
@@ -65,7 +65,7 @@ export class MongoRateLimitStore {
               expiresAt: resetTime,
             },
           },
-          { upsert: true, new: true, lean: true }
+          { upsert: true, returnDocument: "after", lean: true }
         );
         if (newRecord?.namespace === this.namespace) {
           return this.toRateLimitInfo(newRecord);

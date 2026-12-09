@@ -36,7 +36,18 @@ export const purchaseOrderListQuerySchema = z.object({
   page: positiveInt(1, 1_000_000),
   limit: positiveInt(25, 100),
   search: z.string().trim().max(100).default(""),
-  status: z.enum(["draft", "sent", "cancelled"]).optional(),
+  status: z.enum(["draft", "sent", "partially_received", "received", "cancelled"]).optional(),
+}).strict();
+
+export const receivePurchaseOrderSchema = z.object({
+  idempotencyKey: z.string().uuid(),
+  items: z.array(z.object({
+    itemId: objectId,
+    quantity: safeInteger.positive(),
+  }).strict()).min(1).max(100).refine(
+    (items) => new Set(items.map((item) => item.itemId.toLowerCase())).size === items.length,
+    "Each purchase order item may be received only once per request"
+  ),
 }).strict();
 
 export const purchaseOrderIdParamsSchema = z.object({
