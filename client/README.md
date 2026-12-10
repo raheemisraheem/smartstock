@@ -2,10 +2,10 @@
 
 The React and Vite client provides sign-in, shop registration, organization
 selection and switching, session restoration, and a responsive inventory
-workspace shell. Inventory, supplier, purchase-order, reporting, team, and
-settings APIs are not implemented yet; those screens are labeled as previews or
-coming soon. Dashboard figures and activity are illustrative examples, not
-business data.
+workspace shell. Inventory, supplier, and purchase-order pages use the
+corresponding tenant-scoped APIs. Reporting, team invitations, and settings
+remain previews or coming soon. Dashboard figures and activity are illustrative
+examples, not business data.
 
 ## Setup
 
@@ -55,7 +55,16 @@ concurrent expired-token responses. The refresh token stays in the server's
 HttpOnly cookie. The only browser storage used by this client is the selected
 light/dark theme preference.
 
-The server remains responsible for authorization. The current backend provides
-authentication, active membership checks, and owner/manager access to
-`/api/organizations/:orgId`; it does not yet expose inventory or team-management
-permissions or endpoints.
+The server remains responsible for authorization, tenant scope, and plan
+restrictions. The client hides unavailable controls but does not replace server
+checks.
+
+## Purchase orders
+
+The purchase-orders page supports searching and filtering paginated orders,
+creating and editing drafts, marking drafts sent, cancelling eligible orders,
+and recording partial or full receipts. Receiving retries reuse the saved
+idempotency key and payload when the previous request's outcome is uncertain.
+Owners and managers on Pro or Business can make changes; Free-plan users and
+staff have read-only access. Staff do not see order costs or totals. The server
+remains authoritative for role, tenant, plan, and quantity validation.

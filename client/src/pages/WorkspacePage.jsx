@@ -5,7 +5,7 @@ const descriptions = {
   Products: "Your product catalog will live here once inventory services are connected.",
   Inventory: "View and manage on-hand stock when inventory endpoints become available.",
   "Stock movements": "Stock receipts, adjustments, and transfers will appear here.",
-  "Purchase orders": "Create and track purchase orders when this workflow is implemented.",
+  "Purchase orders": "Create and track orders on the dedicated purchase-orders page.",
   Reports: "Reports will use your real inventory data once the reporting APIs are ready.",
   "Team members": "Team management is not available in the current backend.",
   Settings: "Organization settings are not available in the current backend.",

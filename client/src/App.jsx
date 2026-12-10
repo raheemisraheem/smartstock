@@ -15,7 +15,9 @@ import { WorkspacePage } from "./pages/WorkspacePage";
 import { ProductsPage } from "./pages/ProductsPage";
 import { MovementsPage } from "./pages/MovementsPage";
 import { SuppliersPage } from "./pages/SuppliersPage";
+import { PurchaseOrdersPage } from "./pages/PurchaseOrdersPage";
 import "./inventory.css";
+import "./purchase-orders.css";
 
 const queryClient = new QueryClient({
   defaultOptions: {
@@ -57,7 +59,7 @@ export default function App() {
                     <Route path="inventory" element={<InventoryPage />} />
                     <Route path="movements" element={<MovementsPage />} />
                     <Route path="suppliers" element={<SuppliersPage />} />
-                    <Route path="purchase-orders" element={<WorkspacePage section="Purchase orders" />} />
+                    <Route path="purchase-orders" element={<PurchaseOrdersPage />} />
                     <Route path="reports" element={<WorkspacePage section="Reports" />} />
                     <Route path="team" element={<WorkspacePage section="Team members" />} />
                     <Route path="settings" element={<WorkspacePage section="Settings" />} />

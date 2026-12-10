@@ -24,7 +24,7 @@ Small businesses need a reliable way to organize products and locations, control
 | Authentication, organizations, memberships, and RBAC | Implemented |
 | Products, categories, variants, locations, and suppliers | Implemented |
 | Stock operations, movement ledger, inventory summary | Implemented |
-| Purchase orders | Backend implemented; frontend deferred |
+| Purchase orders | Backend and frontend implemented |
 | Reports | Deferred; the route is a placeholder |
 | Team invitations | Deferred; membership/RBAC exists, invitations do not |
 | Settings | Deferred; organization settings UI is a placeholder |
@@ -143,7 +143,10 @@ quantities, and an idempotency key. PO quantities, receipt records, stock levels
 and immutable stock logs are updated atomically; retries with the same key and
 payload do not repeat stock changes. Partially received orders cannot be cancelled
 and continue to protect their supplier, location, product, and variant references
-from archival/deactivation.
+from archival/deactivation. The frontend supports search, pagination, status
+filters, draft editing, order actions, and partial/full receiving. It preserves
+the receipt key and payload across ambiguous retries; server-side validation and
+authorization remain authoritative.
 
 ## Testing and quality checks
 
@@ -238,7 +241,7 @@ Review the listed staged and unstaged file names before staging anything. Keep p
 
 ## Limitations and roadmap
 
-- Purchase orders, reporting workflows, team invitations, organization settings, and real notifications.
+- Reporting workflows, team invitations, organization settings, and real notifications.
 - Additional integration/browser tests for production cookie, CORS, and deployment behavior.
 - Production monitoring, backups, and operational runbooks.
 
