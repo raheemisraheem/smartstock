@@ -2,9 +2,21 @@ import {
   useCallback,
   useEffect,
   useMemo,
+  useRef,
   useState,
 } from "react";
-import { api, refreshSession, setAccessToken } from "../services/api";
+import { useQueryClient } from "@tanstack/react-query";
+import {
+  api,
+  advanceSessionLifecycleEpoch,
+  assertSessionLifecycle,
+  beginTenantTransition,
+  endTenantTransition,
+  getSessionLifecycleEpoch,
+  refreshSession,
+  setAccessToken,
+  waitForPendingRefresh,
+} from "../services/api";
 import { AuthContext } from "./auth-context";
 
 function getActiveMembership(profile) {
@@ -18,15 +30,22 @@ function getActiveMembership(profile) {
 }
 
 export function AuthProvider({ children }) {
+  const queryClient = useQueryClient();
+  const organizationSwitchLock = useRef(false);
+  const organizationSwitchPromise = useRef(null);
+  const logoutPromise = useRef(null);
   const [session, setSession] = useState({
     status: "loading",
     user: null,
     organizations: [],
     activeOrganizationId: null,
     role: null,
+    isSwitchingOrganization: false,
   });
+  const [purchaseOrderReceiptAttempts, setPurchaseOrderReceiptAttempts] = useState({});
 
-  const applyProfile = useCallback((profile) => {
+  const applyProfile = useCallback((profile, lifecycleEpoch = getSessionLifecycleEpoch()) => {
+    assertSessionLifecycle(lifecycleEpoch);
     const organizations = (profile.organizations || []).filter(
       (organization) => organization.status === "active"
     );
@@ -40,17 +59,24 @@ export function AuthProvider({ children }) {
       organizations,
       activeOrganizationId: profile.activeOrganizationId,
       role: activeMembership?.role || null,
+      isSwitchingOrganization: false,
     });
   }, []);
 
-  const loadProfile = useCallback(async () => {
-    const { data } = await api.get("/auth/me");
-    applyProfile(data);
+  const loadProfile = useCallback(async (lifecycleEpoch = getSessionLifecycleEpoch()) => {
+    const { data } = await api.get("/auth/me", {
+      _requiredSessionLifecycleEpoch: lifecycleEpoch,
+    });
+    assertSessionLifecycle(lifecycleEpoch);
+    applyProfile(data, lifecycleEpoch);
     return data;
   }, [applyProfile]);
 
   const clearSession = useCallback(() => {
+    advanceSessionLifecycleEpoch();
+    endTenantTransition();
     setAccessToken(null);
+    setPurchaseOrderReceiptAttempts({});
     window.dispatchEvent(new Event("smartstock:clear-query-cache"));
     setSession({
       status: "unauthenticated",
@@ -58,27 +84,24 @@ export function AuthProvider({ children }) {
       organizations: [],
       activeOrganizationId: null,
       role: null,
+      isSwitchingOrganization: false,
     });
   }, []);
 
   useEffect(() => {
     let active = true;
+    const lifecycleEpoch = getSessionLifecycleEpoch();
     const restoreSession = async () => {
       try {
-        await refreshSession();
-        const { data: profile } = await api.get("/auth/me");
-        if (active) applyProfile(profile);
+        await refreshSession(lifecycleEpoch);
+        assertSessionLifecycle(lifecycleEpoch);
+        const { data: profile } = await api.get("/auth/me", {
+          _requiredSessionLifecycleEpoch: lifecycleEpoch,
+        });
+        assertSessionLifecycle(lifecycleEpoch);
+        if (active) applyProfile(profile, lifecycleEpoch);
       } catch {
-        setAccessToken(null);
-        if (active) {
-          setSession({
-            status: "unauthenticated",
-            user: null,
-            organizations: [],
-            activeOrganizationId: null,
-            role: null,
-          });
-        }
+        if (active && lifecycleEpoch === getSessionLifecycleEpoch()) clearSession();
       }
     };
 
@@ -93,12 +116,32 @@ export function AuthProvider({ children }) {
 
   const login = useCallback(
     async (credentials) => {
+      if (logoutPromise.current) await logoutPromise.current.catch(() => {});
+      if (organizationSwitchPromise.current) {
+        await organizationSwitchPromise.current.catch(() => {});
+      }
+      const lifecycleEpoch = advanceSessionLifecycleEpoch();
+      setAccessToken(null);
+      let tokenUpdated = false;
       try {
-        const { data } = await api.post("/auth/login", credentials);
+        await waitForPendingRefresh();
+        assertSessionLifecycle(lifecycleEpoch);
+        const { data } = await api.post("/auth/login", credentials, {
+          _requiredSessionLifecycleEpoch: lifecycleEpoch,
+        });
+        assertSessionLifecycle(lifecycleEpoch);
         setAccessToken(data.accessToken);
-        await loadProfile();
+        tokenUpdated = true;
+        await loadProfile(lifecycleEpoch);
         return { success: true };
       } catch (error) {
+        if (
+          tokenUpdated
+          && lifecycleEpoch === getSessionLifecycleEpoch()
+        ) {
+          clearSession();
+        }
+        if (lifecycleEpoch !== getSessionLifecycleEpoch()) throw error;
         const selection =
           error.response?.status === 409 &&
           error.response?.data?.error?.code === "ORGANIZATION_SELECTION_REQUIRED"
@@ -110,34 +153,167 @@ export function AuthProvider({ children }) {
         throw error;
       }
     },
-    [loadProfile]
+    [clearSession, loadProfile]
   );
 
   const register = useCallback(
     async (details) => {
-      const { data } = await api.post("/auth/register", details);
-      setAccessToken(data.accessToken);
-      await loadProfile();
+      if (logoutPromise.current) await logoutPromise.current.catch(() => {});
+      if (organizationSwitchPromise.current) {
+        await organizationSwitchPromise.current.catch(() => {});
+      }
+      const lifecycleEpoch = advanceSessionLifecycleEpoch();
+      setAccessToken(null);
+      let tokenUpdated = false;
+      try {
+        await waitForPendingRefresh();
+        assertSessionLifecycle(lifecycleEpoch);
+        const { data } = await api.post("/auth/register", details, {
+          _requiredSessionLifecycleEpoch: lifecycleEpoch,
+        });
+        assertSessionLifecycle(lifecycleEpoch);
+        setAccessToken(data.accessToken);
+        tokenUpdated = true;
+        await loadProfile(lifecycleEpoch);
+      } catch (error) {
+        if (
+          tokenUpdated
+          && lifecycleEpoch === getSessionLifecycleEpoch()
+        ) {
+          clearSession();
+        }
+        throw error;
+      }
     },
-    [loadProfile]
+    [clearSession, loadProfile]
   );
 
+  const activeOrganizationId = session.activeOrganizationId;
+  const activeUserId = session.user?.id;
   const switchOrganization = useCallback(
-    async (orgId) => {
-      const { data } = await api.post("/auth/switch-org", { orgId });
-      setAccessToken(data.accessToken);
-      await loadProfile();
+    (orgId) => {
+      if (
+        organizationSwitchLock.current
+        || logoutPromise.current
+        || orgId === activeOrganizationId
+      ) return Promise.resolve();
+      organizationSwitchLock.current = true;
+      const operation = (async () => {
+        const lifecycleEpoch = advanceSessionLifecycleEpoch();
+        setSession((current) => ({ ...current, isSwitchingOrganization: true }));
+        try {
+          const transitionStarted = beginTenantTransition(lifecycleEpoch);
+          await queryClient.cancelQueries();
+          queryClient.clear();
+          await transitionStarted;
+
+          await refreshSession(lifecycleEpoch);
+          assertSessionLifecycle(lifecycleEpoch);
+          const { data: currentProfile } = await api.get("/auth/me", {
+            _requiredSessionLifecycleEpoch: lifecycleEpoch,
+          });
+          assertSessionLifecycle(lifecycleEpoch);
+          if (
+            currentProfile.user?.id !== activeUserId
+            || currentProfile.activeOrganizationId !== activeOrganizationId
+            || !getActiveMembership(currentProfile)
+          ) {
+            throw new Error("Could not verify the current organization session");
+          }
+
+          const { data } = await api.post("/auth/switch-org", { orgId }, {
+            _requiredSessionLifecycleEpoch: lifecycleEpoch,
+          });
+          assertSessionLifecycle(lifecycleEpoch);
+          setAccessToken(data.accessToken);
+          const { data: profile } = await api.get("/auth/me", {
+            _requiredSessionLifecycleEpoch: lifecycleEpoch,
+          });
+          assertSessionLifecycle(lifecycleEpoch);
+          if (
+            profile.user?.id !== activeUserId
+            || profile.activeOrganizationId !== orgId
+            || !getActiveMembership(profile)
+          ) {
+            throw new Error("Could not verify the switched organization session");
+          }
+
+          queryClient.clear();
+          endTenantTransition(lifecycleEpoch);
+          applyProfile(profile, lifecycleEpoch);
+        } catch (error) {
+          if (lifecycleEpoch !== getSessionLifecycleEpoch()) throw error;
+          queryClient.clear();
+          try {
+            await refreshSession(lifecycleEpoch);
+            assertSessionLifecycle(lifecycleEpoch);
+            const { data: profile } = await api.get("/auth/me", {
+              _requiredSessionLifecycleEpoch: lifecycleEpoch,
+            });
+            assertSessionLifecycle(lifecycleEpoch);
+            if (
+              profile.user?.id !== activeUserId
+              || !getActiveMembership(profile)
+            ) {
+              throw new Error("Could not verify the organization session", {
+                cause: error,
+              });
+            }
+            queryClient.clear();
+            endTenantTransition(lifecycleEpoch);
+            applyProfile(profile, lifecycleEpoch);
+            if (profile.activeOrganizationId === orgId) return;
+          } catch {
+            if (lifecycleEpoch === getSessionLifecycleEpoch()) clearSession();
+          }
+          throw error;
+        } finally {
+          endTenantTransition(lifecycleEpoch);
+        }
+      })();
+      const trackedOperation = operation.finally(() => {
+        organizationSwitchLock.current = false;
+        organizationSwitchPromise.current = null;
+      });
+      organizationSwitchPromise.current = trackedOperation;
+      return trackedOperation;
     },
-    [loadProfile]
+    [activeOrganizationId, activeUserId, applyProfile, clearSession, queryClient]
   );
 
-  const logout = useCallback(async () => {
-    try {
-      await api.post("/auth/logout");
-    } finally {
-      clearSession();
-    }
-  }, [clearSession]);
+  const logout = useCallback(() => {
+    if (logoutPromise.current) return logoutPromise.current;
+    const operation = (async () => {
+      if (organizationSwitchPromise.current) {
+        await organizationSwitchPromise.current.catch(() => {});
+      }
+      const lifecycleEpoch = advanceSessionLifecycleEpoch();
+      setAccessToken(null);
+      setPurchaseOrderReceiptAttempts({});
+      setSession((current) => ({
+        ...current,
+        status: "loading",
+        isSwitchingOrganization: true,
+      }));
+      try {
+        const transitionStarted = beginTenantTransition(lifecycleEpoch);
+        await queryClient.cancelQueries();
+        queryClient.clear();
+        await transitionStarted;
+        await api.post("/auth/logout", null, {
+          _requiredSessionLifecycleEpoch: lifecycleEpoch,
+        });
+      } finally {
+        if (lifecycleEpoch === getSessionLifecycleEpoch()) clearSession();
+        endTenantTransition(lifecycleEpoch);
+      }
+    })();
+    const trackedOperation = operation.finally(() => {
+      logoutPromise.current = null;
+    });
+    logoutPromise.current = trackedOperation;
+    return trackedOperation;
+  }, [clearSession, queryClient]);
 
   const value = useMemo(
     () => ({
@@ -147,8 +323,18 @@ export function AuthProvider({ children }) {
       switchOrganization,
       logout,
       reloadProfile: loadProfile,
+      purchaseOrderReceiptAttempts,
+      setPurchaseOrderReceiptAttempts,
     }),
-    [session, login, register, switchOrganization, logout, loadProfile]
+    [
+      session,
+      login,
+      register,
+      switchOrganization,
+      logout,
+      loadProfile,
+      purchaseOrderReceiptAttempts,
+    ]
   );
 
   return <AuthContext.Provider value={value}>{children}</AuthContext.Provider>;

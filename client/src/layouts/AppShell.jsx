@@ -26,7 +26,7 @@ import { useAuth } from "../contexts/useAuth";
 import { useTheme } from "../contexts/useTheme";
 import { useToast } from "../contexts/useToast";
 import { api } from "../services/api";
-import { EmptyState, Skeleton } from "../components/ui";
+import { EmptyState, LoadingScreen, Skeleton } from "../components/ui";
 
 const primaryNavigation = [
   { label: "Dashboard", path: "/", icon: LayoutDashboard },
@@ -72,6 +72,7 @@ export function AppShell() {
     user,
     organizations,
     activeOrganizationId,
+    isSwitchingOrganization,
     role,
     switchOrganization,
     logout,
@@ -98,7 +99,7 @@ export function AppShell() {
       const { data } = await api.get(`/organizations/${activeOrganizationId}`);
       return data.organization;
     },
-    enabled: Boolean(canManage && activeOrganizationId),
+    enabled: Boolean(canManage && activeOrganizationId && !isSwitchingOrganization),
   });
   const title = location.pathname === "/"
     ? "Dashboard"
@@ -164,6 +165,10 @@ export function AppShell() {
       setSearch("");
       setSearchOpen(false);
     }
+  }
+
+  if (isSwitchingOrganization) {
+    return <LoadingScreen label="Switching organization" />;
   }
 
   return (

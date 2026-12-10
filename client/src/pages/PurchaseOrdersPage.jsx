@@ -142,15 +142,24 @@ function orderLocationName(purchaseOrder, locationById) {
 }
 
 export function PurchaseOrdersPage() {
-  const { activeOrganizationId, organizations, role, user } = useAuth();
+  const {
+    activeOrganizationId,
+    isSwitchingOrganization,
+    organizations,
+    purchaseOrderReceiptAttempts: receiptAttempts,
+    role,
+    setPurchaseOrderReceiptAttempts: setReceiptAttempts,
+    user,
+  } = useAuth();
   const { notify } = useToast();
   const queryClient = useQueryClient();
   const activeOrganization = organizations.find(
     (organization) => organization.id === activeOrganizationId
   );
   const canManage = role === "owner" || role === "manager";
-  const canViewCosts = canManage;
+  const canViewCosts = canManage && !isSwitchingOrganization;
   const canWrite = canManage
+    && !isSwitchingOrganization
     && ["pro", "business"].includes(activeOrganization?.plan);
   const [filters, setFilters] = useState({ search: "", status: "", page: 1 });
   const [editorOpen, setEditorOpen] = useState(false);
@@ -160,7 +169,6 @@ export function PurchaseOrdersPage() {
   const [confirmAction, setConfirmAction] = useState(null);
   const [receiveOrder, setReceiveOrder] = useState(null);
   const [receiveQuantities, setReceiveQuantities] = useState({});
-  const [receiptAttempts, setReceiptAttempts] = useState({});
   const [receiveValidationError, setReceiveValidationError] = useState("");
   const saveLock = useRef(false);
   const receiveLock = useRef(false);
@@ -173,29 +181,29 @@ export function PurchaseOrdersPage() {
       search: filters.search.trim(),
       ...(filters.status ? { status: filters.status } : {}),
     }),
-    enabled: Boolean(activeOrganizationId),
+    enabled: Boolean(activeOrganizationId && !isSwitchingOrganization),
   });
   const suppliersQuery = useQuery({
     queryKey: ["purchase-order-suppliers", activeOrganizationId],
     queryFn: () => fetchSuppliers({ page: 1, limit: 100 }),
-    enabled: Boolean(activeOrganizationId),
+    enabled: Boolean(activeOrganizationId && !isSwitchingOrganization),
   });
   const locationsQuery = useQuery({
     queryKey: ["purchase-order-locations", activeOrganizationId],
     queryFn: () => fetchLocations(),
-    enabled: Boolean(activeOrganizationId),
+    enabled: Boolean(activeOrganizationId && !isSwitchingOrganization),
   });
   const detailQuery = useQuery({
     queryKey: ["purchase-order", activeOrganizationId, user?.id, role, detailId],
     queryFn: () => fetchPurchaseOrder(detailId),
-    enabled: Boolean(activeOrganizationId && detailId),
+    enabled: Boolean(activeOrganizationId && detailId && !isSwitchingOrganization),
   });
   const detailItems = detailQuery.data?.items || [];
   const detailProductsQueries = useQueries({
     queries: detailItems.map((item) => ({
       queryKey: ["product", activeOrganizationId, user?.id, role, item.productId],
       queryFn: () => fetchProduct(item.productId),
-      enabled: Boolean(activeOrganizationId && detailId),
+      enabled: Boolean(activeOrganizationId && detailId && !isSwitchingOrganization),
     })),
   });
 
@@ -207,14 +215,16 @@ export function PurchaseOrdersPage() {
         limit: 100,
         search: item.productSearch.trim(),
       }),
-      enabled: Boolean(activeOrganizationId && editorOpen),
+      enabled: Boolean(activeOrganizationId && editorOpen && !isSwitchingOrganization),
     })),
   });
   const selectedProductQueries = useQueries({
     queries: draftForm.items.map((item) => ({
       queryKey: ["product", activeOrganizationId, user?.id, role, item.productId],
       queryFn: () => fetchProduct(item.productId),
-      enabled: Boolean(activeOrganizationId && editorOpen && item.productId),
+      enabled: Boolean(
+        activeOrganizationId && editorOpen && item.productId && !isSwitchingOrganization
+      ),
     })),
   });
   const variantQueries = useQueries({
@@ -224,6 +234,7 @@ export function PurchaseOrdersPage() {
       enabled: Boolean(
         editorOpen
         && activeOrganizationId
+        && !isSwitchingOrganization
         && item.productId
         && selectedProductQueries[index]?.data?.product?.hasVariants
       ),
@@ -341,7 +352,12 @@ export function PurchaseOrdersPage() {
 
   function submitDraft(event) {
     event.preventDefault();
-    if (!canWrite || saveMutation.isPending || saveLock.current) return;
+    if (
+      !canWrite
+      || isSwitchingOrganization
+      || saveMutation.isPending
+      || saveLock.current
+    ) return;
     if (!draftForm.supplierId || !draftForm.locationId) {
       notify("Choose a supplier and location", "error");
       return;
@@ -421,7 +437,12 @@ export function PurchaseOrdersPage() {
 
   function submitReceipt(event) {
     event.preventDefault();
-    if (!receiveOrder || receiveMutation.isPending || receiveLock.current) return;
+    if (
+      !receiveOrder
+      || isSwitchingOrganization
+      || receiveMutation.isPending
+      || receiveLock.current
+    ) return;
     let payload = receiptAttempts[receiveOrder.id];
     if (!payload) {
       const items = [];
