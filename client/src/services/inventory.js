@@ -90,13 +90,7 @@ export async function createStockMovement(operation, payload) {
   return data;
 }
 
-export function formatRupees(paise) {
-  return new Intl.NumberFormat("en-IN", {
-    style: "currency",
-    currency: "INR",
-    maximumFractionDigits: 2,
-  }).format(paise / 100);
-}
+export { formatRupees } from "./formatRupees.js";
 
 export function rupeesToPaise(value) {
   const normalized = String(value).trim();
