@@ -11,6 +11,7 @@ const purchaseOrderItem = z.object({
 const purchaseOrderItems = z.array(purchaseOrderItem).min(1).max(100);
 
 export const createPurchaseOrderSchema = z.object({
+  idempotencyKey: z.string().uuid(),
   supplierId: objectId,
   locationId: objectId,
   items: purchaseOrderItems,

@@ -38,6 +38,8 @@ function serializePurchaseOrder(purchaseOrder, canViewCosts) {
   const { _id, supplierId, locationId, items, ...fields } = purchaseOrder;
   delete fields.orgId;
   delete fields.__v;
+  delete fields.idempotencyKey;
+  delete fields.requestHash;
   const serialized = {
     id: String(_id),
     ...fields,
@@ -84,6 +86,30 @@ function assertSameReceiptRequest(receipt, requestHash) {
       409,
       "IDEMPOTENCY_KEY_REUSED",
       "This idempotency key was already used for a different purchase order receipt"
+    );
+  }
+}
+
+function purchaseOrderRequestHash(input) {
+  const payload = {
+    supplierId: String(input.supplierId).toLowerCase(),
+    locationId: String(input.locationId).toLowerCase(),
+    items: input.items.map((item) => ({
+      productId: String(item.productId).toLowerCase(),
+      variantId: item.variantId ? String(item.variantId).toLowerCase() : null,
+      qtyOrdered: item.qtyOrdered,
+      unitCost: item.unitCost,
+    })),
+  };
+  return createHash("sha256").update(JSON.stringify(payload)).digest("hex");
+}
+
+function assertSamePurchaseOrderRequest(purchaseOrder, requestHash) {
+  if (purchaseOrder.requestHash !== requestHash) {
+    throw new AppError(
+      409,
+      "IDEMPOTENCY_KEY_REUSED",
+      "This idempotency key was already used for a different purchase order"
     );
   }
 }
@@ -245,48 +271,82 @@ export async function getPurchaseOrder(orgId, purchaseOrderId, canViewCosts) {
 }
 
 export async function createPurchaseOrder(orgId, input, canViewCosts) {
+  const tenantId = toObjectId(orgId);
+  const idempotencyKey = input.idempotencyKey.toLowerCase();
+  const requestHash = purchaseOrderRequestHash(input);
+  const idempotencyFilter = { orgId: tenantId, idempotencyKey };
   let purchaseOrderId;
-  await withTransaction(async (session) => {
-    const organization = await lockOrganization(orgId, session);
-    assertPlanCanWrite(organization);
-    const items = normalizeItems(input.items);
-    await validateReferences(
-      orgId,
-      input.supplierId,
-      input.locationId,
-      input.items,
-      session
-    );
-
-    const year = new Date().getUTCFullYear();
-    const counter = await Counter.findOneAndUpdate(
-      { orgId: toObjectId(orgId), year },
-      { $inc: { sequence: 1 } },
-      {
-        upsert: true,
-        returnDocument: "after",
-        session,
-        setDefaultsOnInsert: false,
+  try {
+    await withTransaction(async (session) => {
+      let existing = await PurchaseOrder.findOne(idempotencyFilter)
+        .select("_id requestHash")
+        .session(session);
+      if (existing) {
+        assertSamePurchaseOrderRequest(existing, requestHash);
+        purchaseOrderId = existing._id;
+        return;
       }
-    );
-    if (!Number.isSafeInteger(counter.sequence)) {
-      throw new AppError(409, "PURCHASE_ORDER_SEQUENCE_EXHAUSTED", "Purchase order numbering is exhausted");
-    }
 
-    const [purchaseOrder] = await PurchaseOrder.create(
-      [{
-        orgId: toObjectId(orgId),
-        poNumber: `PO-${year}-${String(counter.sequence).padStart(4, "0")}`,
-        supplierId: toObjectId(input.supplierId),
-        locationId: toObjectId(input.locationId),
-        status: "draft",
-        items,
-        totalCost: calculateTotal(input.items),
-      }],
-      { session }
-    );
-    purchaseOrderId = purchaseOrder._id;
-  });
+      const organization = await lockOrganization(tenantId, session);
+      assertPlanCanWrite(organization);
+      existing = await PurchaseOrder.findOne(idempotencyFilter)
+        .select("_id requestHash")
+        .session(session);
+      if (existing) {
+        assertSamePurchaseOrderRequest(existing, requestHash);
+        purchaseOrderId = existing._id;
+        return;
+      }
+
+      const items = normalizeItems(input.items);
+      await validateReferences(
+        orgId,
+        input.supplierId,
+        input.locationId,
+        input.items,
+        session
+      );
+
+      const year = new Date().getUTCFullYear();
+      const counter = await Counter.findOneAndUpdate(
+        { orgId: tenantId, year },
+        { $inc: { sequence: 1 } },
+        {
+          upsert: true,
+          returnDocument: "after",
+          session,
+          setDefaultsOnInsert: false,
+        }
+      );
+      if (!Number.isSafeInteger(counter.sequence)) {
+        throw new AppError(409, "PURCHASE_ORDER_SEQUENCE_EXHAUSTED", "Purchase order numbering is exhausted");
+      }
+
+      const [purchaseOrder] = await PurchaseOrder.create(
+        [{
+          orgId: tenantId,
+          idempotencyKey,
+          requestHash,
+          poNumber: `PO-${year}-${String(counter.sequence).padStart(4, "0")}`,
+          supplierId: toObjectId(input.supplierId),
+          locationId: toObjectId(input.locationId),
+          status: "draft",
+          items,
+          totalCost: calculateTotal(input.items),
+        }],
+        { session }
+      );
+      purchaseOrderId = purchaseOrder._id;
+    });
+  } catch (error) {
+    if (error?.code !== 11000) throw error;
+    const existing = await PurchaseOrder.findOne(idempotencyFilter)
+      .select("_id requestHash")
+      .lean();
+    if (!existing) throw error;
+    assertSamePurchaseOrderRequest(existing, requestHash);
+    purchaseOrderId = existing._id;
+  }
   return getPurchaseOrder(orgId, purchaseOrderId, canViewCosts);
 }
 

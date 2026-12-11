@@ -63,8 +63,18 @@ checks.
 
 The purchase-orders page supports searching and filtering paginated orders,
 creating and editing drafts, marking drafts sent, cancelling eligible orders,
-and recording partial or full receipts. Receiving retries reuse the saved
-idempotency key and payload when the previous request's outcome is uncertain.
+and recording partial or full receipts. Create requests and receiving retries
+reuse their saved idempotency keys and payloads when the previous request's
+outcome is uncertain. Create attempts are held in memory by organization, so
+they survive page and tenant remounts but not a full browser reload or logout.
+Only recognized pre-write validation rejections unlock create-form corrections;
+the same key is retained for the corrected request. Network errors, timeouts,
+server errors, and other uncertain outcomes keep the original payload locked.
+A create-key conflict requires explicit abandonment, which warns that a new
+attempt could duplicate an order if the original request succeeded. Owners and
+managers may replay an unresolved request after plan downgrade, but cannot start
+a new Free-plan create. Attempts clear after confirmed success or explicit
+abandonment, and on session end to avoid cross-session data exposure.
 Owners and managers on Pro or Business can make changes; Free-plan users and
 staff have read-only access. Staff do not see order costs or totals. The server
 remains authoritative for role, tenant, plan, and quantity validation.

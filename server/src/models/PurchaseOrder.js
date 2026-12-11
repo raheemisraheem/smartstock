@@ -71,6 +71,8 @@ const purchaseOrderSchema = new mongoose.Schema(
       trim: true,
       match: /^PO-\d{4}-\d{4,}$/,
     },
+    idempotencyKey: { type: String, maxlength: 36 },
+    requestHash: { type: String, match: /^[a-f\d]{64}$/i },
     supplierId: {
       type: mongoose.Schema.Types.ObjectId,
       ref: "Supplier",
@@ -111,6 +113,13 @@ const purchaseOrderSchema = new mongoose.Schema(
 );
 
 purchaseOrderSchema.index({ orgId: 1, poNumber: 1 }, { unique: true });
+purchaseOrderSchema.index(
+  { orgId: 1, idempotencyKey: 1 },
+  {
+    unique: true,
+    partialFilterExpression: { idempotencyKey: { $type: "string" } },
+  }
+);
 purchaseOrderSchema.index({ orgId: 1, status: 1, createdAt: -1 });
 purchaseOrderSchema.index({ orgId: 1, supplierId: 1, createdAt: -1 });
 purchaseOrderSchema.index({ orgId: 1, locationId: 1, status: 1 });

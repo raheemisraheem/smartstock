@@ -44,7 +44,7 @@ is not, to support local HTTP development. The cookie is `SameSite=Lax` and scop
 | `GET` | `/api/products?supplierId=:id` | Filter active products by an active supplier in the same organization. |
 | `GET` | `/api/purchase-orders` | Search and paginate tenant purchase orders; optional `status`, `search`, `page`, and `limit`. |
 | `GET` | `/api/purchase-orders/:id` | Read a tenant purchase order. Staff cannot view unit costs or totals. |
-| `POST` | `/api/purchase-orders` | Create a draft on Pro/Business. Body: `{ "supplierId": "<id>", "locationId": "<id>", "items": [{ "productId": "<id>", "variantId": "<optional id>", "qtyOrdered": 1, "unitCost": 100 }] }`; a variant ID is required for variant-tracked products. Costs are integer paise and totals are server-calculated. |
+| `POST` | `/api/purchase-orders` | Create a draft on Pro/Business. Body: `{ "idempotencyKey": "<UUID>", "supplierId": "<id>", "locationId": "<id>", "items": [{ "productId": "<id>", "variantId": "<optional id>", "qtyOrdered": 1, "unitCost": 100 }] }`; a variant ID is required for variant-tracked products. Costs are integer paise and totals are server-calculated. Identical retries return the original order; changed payload with the same key returns `409 IDEMPOTENCY_KEY_REUSED`. |
 | `PATCH` | `/api/purchase-orders/:id` | Edit supplier, location, or full item list while the order is a draft. |
 | `POST` | `/api/purchase-orders/:id/send` | Transition a draft to sent. |
 | `POST` | `/api/purchase-orders/:id/cancel` | Cancel a draft or sent order. |
@@ -63,7 +63,13 @@ Purchase orders are organization-scoped. Free organizations can read but cannot
 write purchase orders; Pro and Business organizations may create and update drafts
 and receive orders. Owners/managers may write, while staff are read-only and do not
 receive unit costs or totals. Numbers use an atomic organization/year counter and
-the UTC calendar year in `PO-YYYY-NNNN`. Items have stable IDs and start with
+the UTC calendar year in `PO-YYYY-NNNN`. Create requests require a UUID
+idempotency key scoped to the organization. The canonical payload hash and order
+are committed with the counter in one transaction; identical retries do not
+allocate another number. An authorized replay can return its existing order after
+a plan downgrade, while a new key is still subject to the plan restriction. The
+unique index is partial so legacy orders without a key remain valid. Items have
+stable IDs and start with
 `qtyReceived: 0`. Receiving a sent or partially received order updates its received
 quantities, status (`partially_received` or `received`), stock level, immutable
 stock log, and receipt record atomically. Idempotency keys are organization-scoped;

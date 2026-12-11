@@ -1,4 +1,4 @@
-import { useRef, useState } from "react";
+import { useEffect, useRef, useState } from "react";
 import { useMutation, useQueries, useQuery, useQueryClient } from "@tanstack/react-query";
 import {
   ClipboardList,
@@ -42,6 +42,10 @@ import {
   receivePurchaseOrder,
   savePurchaseOrder,
 } from "../services/purchaseOrders";
+import {
+  assertSessionLifecycle,
+  getSessionLifecycleEpoch,
+} from "../services/api";
 
 const pageSize = 10;
 const safeIntegerMaximum = BigInt(Number.MAX_SAFE_INTEGER);
@@ -64,6 +68,13 @@ const statusOptions = [
   ...Object.entries(statusLabels).map(([value, label]) => ({ value, label })),
 ];
 const dateFormat = new Intl.DateTimeFormat("en-IN", { dateStyle: "medium" });
+const definitiveCreateRejectionCodes = new Set([
+  "INVALID_JSON",
+  "VALIDATION_ERROR",
+  "VARIANT_REQUIRED",
+  "VARIANT_NOT_ALLOWED",
+  "PURCHASE_ORDER_TOTAL_TOO_LARGE",
+]);
 
 function createUuid() {
   if (!globalThis.crypto?.randomUUID) {
@@ -88,6 +99,20 @@ function newDraftForm() {
     supplierId: "",
     locationId: "",
     items: [newDraftLine()],
+  };
+}
+
+function draftFormFromPayload(payload) {
+  return {
+    supplierId: payload.supplierId,
+    locationId: payload.locationId,
+    items: payload.items.map((item) => ({
+      ...newDraftLine(),
+      productId: item.productId,
+      variantId: item.variantId || "",
+      qtyOrdered: String(item.qtyOrdered),
+      unitCost: priceInput(item.unitCost),
+    })),
   };
 }
 
@@ -141,11 +166,22 @@ function orderLocationName(purchaseOrder, locationById) {
     || `Location ${purchaseOrder.locationId.slice(0, 8)}`;
 }
 
+function isDefinitiveCreateRejection(error) {
+  const status = error.response?.status;
+  const code = error.response?.data?.error?.code;
+  return (
+    (status === 400 && definitiveCreateRejectionCodes.has(code))
+    || (status === 404 && code === "NOT_FOUND")
+  );
+}
+
 export function PurchaseOrdersPage() {
   const {
     activeOrganizationId,
     isSwitchingOrganization,
     organizations,
+    purchaseOrderCreateAttempts: createAttempts,
+    setPurchaseOrderCreateAttempts: setCreateAttempts,
     purchaseOrderReceiptAttempts: receiptAttempts,
     role,
     setPurchaseOrderReceiptAttempts: setReceiptAttempts,
@@ -170,6 +206,7 @@ export function PurchaseOrdersPage() {
   const [receiveOrder, setReceiveOrder] = useState(null);
   const [receiveQuantities, setReceiveQuantities] = useState({});
   const [receiveValidationError, setReceiveValidationError] = useState("");
+  const [confirmAbandonCreate, setConfirmAbandonCreate] = useState(false);
   const saveLock = useRef(false);
   const receiveLock = useRef(false);
 
@@ -241,27 +278,110 @@ export function PurchaseOrdersPage() {
     })),
   });
 
-  const invalidateAffectedData = () => {
-    queryClient.invalidateQueries({ queryKey: ["purchase-orders", activeOrganizationId] });
-    queryClient.invalidateQueries({ queryKey: ["purchase-order", activeOrganizationId] });
-    queryClient.invalidateQueries({ queryKey: ["inventory", activeOrganizationId] });
-    queryClient.invalidateQueries({ queryKey: ["dashboard-summary", activeOrganizationId] });
-    queryClient.invalidateQueries({ queryKey: ["dashboard-low-stock", activeOrganizationId] });
-    queryClient.invalidateQueries({ queryKey: ["stock-movements", activeOrganizationId] });
+  const invalidateAffectedData = (organizationId = activeOrganizationId) => {
+    queryClient.invalidateQueries({ queryKey: ["purchase-orders", organizationId] });
+    queryClient.invalidateQueries({ queryKey: ["purchase-order", organizationId] });
+    queryClient.invalidateQueries({ queryKey: ["inventory", organizationId] });
+    queryClient.invalidateQueries({ queryKey: ["dashboard-summary", organizationId] });
+    queryClient.invalidateQueries({ queryKey: ["dashboard-low-stock", organizationId] });
+    queryClient.invalidateQueries({ queryKey: ["stock-movements", organizationId] });
   };
 
   const saveMutation = useMutation({
-    mutationFn: ({ id, payload }) => savePurchaseOrder(id, payload),
+    mutationFn: async (variables) => {
+      assertSessionLifecycle(variables.sessionLifecycleEpoch);
+      if (variables.idempotencyKey) {
+        setCreateAttempts((current) => {
+          const currentAttempt = current[variables.organizationId];
+          if (currentAttempt?.idempotencyKey !== variables.idempotencyKey) return current;
+          return {
+            ...current,
+            [variables.organizationId]: {
+              ...currentAttempt,
+              hasUncertainSubmission: true,
+              planBlocked: false,
+            },
+          };
+        });
+      }
+      const purchaseOrder = await savePurchaseOrder(
+        variables.id,
+        variables.payload,
+        variables.idempotencyKey,
+        variables.sessionLifecycleEpoch
+      );
+      if (!purchaseOrder?.id) {
+        const error = new Error("Purchase order response could not be confirmed");
+        error.code = "UNCERTAIN_PURCHASE_ORDER_RESPONSE";
+        throw error;
+      }
+      return purchaseOrder;
+    },
     onSuccess: (_, variables) => {
+      if (!isCurrentSaveMutation(variables)) return;
       notify(variables.id ? "Purchase order updated" : "Purchase order created");
+      if (variables.idempotencyKey) {
+        setCreateAttempts((current) => {
+          const currentAttempt = current[variables.organizationId];
+          if (currentAttempt?.idempotencyKey !== variables.idempotencyKey) return current;
+          const next = { ...current };
+          delete next[variables.organizationId];
+          return next;
+        });
+      }
       setEditorOpen(false);
       setEditingPurchaseOrderId(null);
       setDraftForm(newDraftForm());
-      invalidateAffectedData();
+      invalidateAffectedData(variables.organizationId);
     },
-    onError: (error) => notify(getInventoryError(error, "Could not save purchase order"), "error"),
-    onSettled: () => {
-      saveLock.current = false;
+    onError: (error, variables) => {
+      if (!isCurrentSaveMutation(variables)) return;
+      const code = error.response?.data?.error?.code;
+      if (variables.idempotencyKey && code === "IDEMPOTENCY_KEY_REUSED") {
+        updateCreateAttempt(variables, {
+          keyConflict: true,
+          canEditAfterRejection: false,
+          hasUncertainSubmission: variables.hasPriorUncertainSubmission,
+        });
+        notify(
+          "This key is already associated with a different purchase order. The saved request is unchanged; abandon it only to start a new order.",
+          "error"
+        );
+        return;
+      }
+      if (variables.idempotencyKey && code === "PLAN_FEATURE_RESTRICTED") {
+        updateCreateAttempt(variables, {
+          planBlocked: true,
+          canEditAfterRejection: false,
+          hasUncertainSubmission: variables.hasPriorUncertainSubmission,
+        });
+      } else if (variables.idempotencyKey && isDefinitiveCreateRejection(error)) {
+        const canCorrect = !variables.hasPriorUncertainSubmission;
+        updateCreateAttempt(variables, {
+          canEditAfterRejection: canCorrect,
+          keyConflict: false,
+          planBlocked: false,
+          hasUncertainSubmission: variables.hasPriorUncertainSubmission,
+        });
+        if (!canCorrect) {
+          notify(
+            "The retry was rejected, but an earlier submission may have succeeded. The saved payload remains locked; retry it unchanged or explicitly abandon it.",
+            "error"
+          );
+          return;
+        }
+      } else if (variables.idempotencyKey) {
+        updateCreateAttempt(variables, {
+          canEditAfterRejection: false,
+          hasUncertainSubmission: true,
+          planBlocked: false,
+        });
+      }
+      notify(getInventoryError(error, "Could not save purchase order"), "error");
+    },
+    onSettled: (...args) => {
+      const variables = args[2];
+      if (saveLock.current === variables) saveLock.current = false;
     },
   });
   const actionMutation = useMutation({
@@ -305,7 +425,74 @@ export function PurchaseOrdersPage() {
   const supplierById = new Map(suppliers.map((supplier) => [supplier.id, supplier]));
   const locationById = new Map(locations.map((location) => [location.id, location]));
   const currentDraftTotal = canViewCosts ? draftTotal(draftForm.items) : null;
+  const savedCreateAttempt = activeOrganizationId
+    ? createAttempts[activeOrganizationId]
+    : null;
+  const createAttempt = editingPurchaseOrderId ? null : savedCreateAttempt;
+  const isCreateRetryLocked = !editingPurchaseOrderId
+    && Boolean(createAttempt)
+    && !createAttempt.canEditAfterRejection;
+  const canReplayCreateAttempt = canManage
+    && !editingPurchaseOrderId
+    && !isSwitchingOrganization
+    && Boolean(createAttempt)
+    && !createAttempt.canEditAfterRejection
+    && (!createAttempt.planBlocked || canWrite)
+    && !createAttempt.keyConflict;
+  const canAccessCreateAttempt = canManage
+    && !isSwitchingOrganization
+    && Boolean(savedCreateAttempt);
   const receiveAttempt = receiveOrder ? receiptAttempts[receiveOrder.id] : null;
+
+  useEffect(() => {
+    if (
+      !activeOrganizationId
+      || !editorOpen
+      || editingPurchaseOrderId
+      || !createAttempt?.canEditAfterRejection
+    ) return;
+    setCreateAttempts((current) => {
+      const currentAttempt = current[activeOrganizationId];
+      if (
+        currentAttempt?.idempotencyKey !== createAttempt.idempotencyKey
+        || currentAttempt.correctionDraft === draftForm
+      ) return current;
+      return {
+        ...current,
+        [activeOrganizationId]: {
+          ...currentAttempt,
+          correctionDraft: draftForm,
+        },
+      };
+    });
+  }, [
+    activeOrganizationId,
+    createAttempt,
+    draftForm,
+    editorOpen,
+    editingPurchaseOrderId,
+    setCreateAttempts,
+  ]);
+
+  function isCurrentSaveMutation(variables) {
+    return (
+      variables.sessionLifecycleEpoch === getSessionLifecycleEpoch()
+      && variables.organizationId === activeOrganizationId
+      && variables.userId === user?.id
+      && !isSwitchingOrganization
+    );
+  }
+
+  function updateCreateAttempt(variables, updates) {
+    setCreateAttempts((current) => {
+      const currentAttempt = current[variables.organizationId];
+      if (currentAttempt?.idempotencyKey !== variables.idempotencyKey) return current;
+      return {
+        ...current,
+        [variables.organizationId]: { ...currentAttempt, ...updates },
+      };
+    });
+  }
 
   function updateFilter(field, value) {
     setFilters((current) => ({ ...current, [field]: value, page: 1 }));
@@ -326,7 +513,9 @@ export function PurchaseOrdersPage() {
             unitCost: priceInput(item.unitCost),
           })),
         }
-      : newDraftForm());
+        : savedCreateAttempt
+          ? savedCreateAttempt.correctionDraft || draftFormFromPayload(savedCreateAttempt.payload)
+        : newDraftForm());
     setEditorOpen(true);
   }
 
@@ -352,12 +541,31 @@ export function PurchaseOrdersPage() {
 
   function submitDraft(event) {
     event.preventDefault();
+    const retryingSavedAttempt = !editingPurchaseOrderId
+      && createAttempt
+      && !createAttempt.canEditAfterRejection;
     if (
-      !canWrite
+      (!canWrite && !(retryingSavedAttempt && canReplayCreateAttempt))
       || isSwitchingOrganization
       || saveMutation.isPending
       || saveLock.current
     ) return;
+    if (retryingSavedAttempt) {
+      if (createAttempt.keyConflict) return;
+      const variables = {
+        id: null,
+        organizationId: activeOrganizationId,
+        userId: user?.id,
+        sessionLifecycleEpoch: getSessionLifecycleEpoch(),
+        hasPriorUncertainSubmission: createAttempt.hasUncertainSubmission === true,
+        payload: createAttempt.payload,
+        idempotencyKey: createAttempt.idempotencyKey,
+      };
+      saveLock.current = variables;
+      saveMutation.mutate(variables);
+      return;
+    }
+    if (!canWrite) return;
     if (!draftForm.supplierId || !draftForm.locationId) {
       notify("Choose a supplier and location", "error");
       return;
@@ -392,15 +600,45 @@ export function PurchaseOrdersPage() {
       if (total > safeIntegerMaximum) {
         throw new Error("Purchase order total exceeds the supported integer range");
       }
-      saveLock.current = true;
-      saveMutation.mutate({
+      const payload = {
+        supplierId: draftForm.supplierId,
+        locationId: draftForm.locationId,
+        items,
+      };
+      const idempotencyKey = editingPurchaseOrderId
+        ? undefined
+        : createAttempt?.idempotencyKey || createUuid();
+      if (idempotencyKey) {
+        const updates = {
+          idempotencyKey,
+          payload,
+          canEditAfterRejection: false,
+          hasUncertainSubmission: createAttempt?.hasUncertainSubmission === true,
+          planBlocked: false,
+        };
+        setCreateAttempts((current) => {
+          const currentAttempt = current[activeOrganizationId];
+          if (
+            currentAttempt
+            && currentAttempt.idempotencyKey !== idempotencyKey
+          ) return current;
+          return {
+            ...current,
+            [activeOrganizationId]: updates,
+          };
+        });
+      }
+      const variables = {
         id: editingPurchaseOrderId,
-        payload: {
-          supplierId: draftForm.supplierId,
-          locationId: draftForm.locationId,
-          items,
-        },
-      });
+        organizationId: activeOrganizationId,
+        userId: user?.id,
+        sessionLifecycleEpoch: getSessionLifecycleEpoch(),
+        hasPriorUncertainSubmission: createAttempt?.hasUncertainSubmission === true,
+        payload,
+        ...(idempotencyKey ? { idempotencyKey } : {}),
+      };
+      saveLock.current = variables;
+      saveMutation.mutate(variables);
     } catch (error) {
       notify(error.message || "Review the purchase order details", "error");
     }
@@ -592,7 +830,11 @@ export function PurchaseOrdersPage() {
         eyebrow="OPERATIONS"
         title="Purchase orders"
         description="Create orders, track deliveries, and record received stock."
-        actions={canWrite ? (
+        actions={canAccessCreateAttempt ? (
+          <Button type="button" onClick={() => openEditor()}>
+            {canReplayCreateAttempt ? "Retry pending creation" : "Resolve saved attempt"}
+          </Button>
+        ) : canWrite ? (
           <Button type="button" onClick={() => openEditor()}>
             <Plus size={16} /> Create purchase order
           </Button>
@@ -668,8 +910,18 @@ export function PurchaseOrdersPage() {
             description={filters.search || filters.status
               ? "Try changing or clearing the search or status filter."
               : "Purchase orders will appear here when they are created."}
-            action={canWrite && !filters.search && !filters.status
-              ? <Button type="button" onClick={() => openEditor()}><Plus size={16} /> Create purchase order</Button>
+            action={(canWrite || canAccessCreateAttempt) && !filters.search && !filters.status
+              ? (
+                <Button type="button" onClick={() => openEditor()}>
+                  {canAccessCreateAttempt
+                    ? canReplayCreateAttempt
+                      ? "Retry pending creation"
+                      : "Resolve saved attempt"
+                    : canWrite
+                    ? <><Plus size={16} /> Create purchase order</>
+                    : null}
+                </Button>
+              )
               : null}
           />
         </div>
@@ -677,7 +929,11 @@ export function PurchaseOrdersPage() {
 
       <Modal
         open={editorOpen}
-        title={editingPurchaseOrderId ? "Edit draft purchase order" : "Create purchase order"}
+        title={editingPurchaseOrderId
+          ? "Edit draft purchase order"
+          : createAttempt
+            ? "Retry purchase order creation"
+            : "Create purchase order"}
         onClose={() => {
           if (!saveMutation.isPending) setEditorOpen(false);
         }}
@@ -695,6 +951,21 @@ export function PurchaseOrdersPage() {
           />
         ) : null}
         <form className="inventory-form po-form" onSubmit={submitDraft}>
+          {isCreateRetryLocked ? (
+            <p className="po-retry-note" role="status">
+              {createAttempt.keyConflict
+                ? "The server reports that this key belongs to a different order. The saved request is locked; abandon it only to start with a new key."
+                : createAttempt.planBlocked && !canWrite
+                  ? "The previous request was rejected by the plan restriction. Its payload is retained; upgrade the plan before retrying."
+                  : createAttempt.planBlocked
+                    ? "The plan now permits a retry. The saved request and key are unchanged."
+                  : "A previous create request may have succeeded. Retry sends the saved order and key unchanged. Abandoning it may create a duplicate if the original request succeeded."}
+            </p>
+          ) : createAttempt?.canEditAfterRejection ? (
+            <p className="po-retry-note" role="status">
+              The server confirmed the previous request was rejected before creating an order. Correct the details and retry with the same key.
+            </p>
+          ) : null}
           <SelectInput
             id="purchase-order-supplier"
             label="Supplier"
@@ -704,7 +975,7 @@ export function PurchaseOrdersPage() {
             ]}
             value={draftForm.supplierId}
             onChange={(event) => updateDraftField("supplierId", event.target.value)}
-            disabled={suppliersQuery.isPending || suppliersQuery.isError}
+            disabled={suppliersQuery.isPending || suppliersQuery.isError || isCreateRetryLocked}
             required
           />
           <SelectInput
@@ -716,7 +987,7 @@ export function PurchaseOrdersPage() {
             ]}
             value={draftForm.locationId}
             onChange={(event) => updateDraftField("locationId", event.target.value)}
-            disabled={locationsQuery.isPending || locationsQuery.isError}
+            disabled={locationsQuery.isPending || locationsQuery.isError || isCreateRetryLocked}
             required
           />
 
@@ -726,7 +997,7 @@ export function PurchaseOrdersPage() {
               <Button
                 type="button"
                 variant="secondary"
-                disabled={draftForm.items.length >= 100}
+                disabled={draftForm.items.length >= 100 || isCreateRetryLocked}
                 onClick={() => setDraftForm((current) => ({
                   ...current,
                   items: [...current.items, newDraftLine()],
@@ -753,7 +1024,7 @@ export function PurchaseOrdersPage() {
                     <button
                       type="button"
                       className="po-line__remove"
-                      disabled={draftForm.items.length <= 1}
+                      disabled={draftForm.items.length <= 1 || isCreateRetryLocked}
                       onClick={() => setDraftForm((current) => ({
                         ...current,
                         items: current.items.filter((line) => line.key !== item.key),
@@ -769,6 +1040,7 @@ export function PurchaseOrdersPage() {
                     placeholder="Search product name or SKU"
                     value={item.productSearch}
                     onChange={(event) => updateDraftLine(item.key, "productSearch", event.target.value)}
+                    disabled={isCreateRetryLocked}
                   />
                   <SelectInput
                     id={`po-product-${item.key}`}
@@ -782,7 +1054,7 @@ export function PurchaseOrdersPage() {
                     ]}
                     value={item.productId}
                     onChange={(event) => updateDraftLine(item.key, "productId", event.target.value)}
-                    disabled={productSearchQueries[index]?.isPending}
+                    disabled={productSearchQueries[index]?.isPending || isCreateRetryLocked}
                     required
                   />
                   {selectedProduct?.hasVariants ? (
@@ -798,7 +1070,7 @@ export function PurchaseOrdersPage() {
                       ]}
                       value={item.variantId}
                       onChange={(event) => updateDraftLine(item.key, "variantId", event.target.value)}
-                      disabled={variantsPending || variantsError || variantOptions.length === 0}
+                      disabled={variantsPending || variantsError || variantOptions.length === 0 || isCreateRetryLocked}
                       required
                     />
                   ) : (
@@ -828,6 +1100,7 @@ export function PurchaseOrdersPage() {
                     inputMode="numeric"
                     value={item.qtyOrdered}
                     onChange={(event) => updateDraftLine(item.key, "qtyOrdered", event.target.value)}
+                    disabled={isCreateRetryLocked}
                     required
                   />
                   {canViewCosts ? (
@@ -839,6 +1112,7 @@ export function PurchaseOrdersPage() {
                       placeholder="0.00"
                       value={item.unitCost}
                       onChange={(event) => updateDraftLine(item.key, "unitCost", event.target.value)}
+                      disabled={isCreateRetryLocked}
                       required
                     />
                   ) : null}
@@ -854,6 +1128,16 @@ export function PurchaseOrdersPage() {
             </div>
           ) : null}
           <div className="inventory-form-actions">
+            {!editingPurchaseOrderId && createAttempt ? (
+              <Button
+                type="button"
+                variant="secondary"
+                disabled={saveMutation.isPending}
+                onClick={() => setConfirmAbandonCreate(true)}
+              >
+                Abandon attempt
+              </Button>
+            ) : null}
             <Button
               type="button"
               variant="secondary"
@@ -862,8 +1146,21 @@ export function PurchaseOrdersPage() {
             >
               Close
             </Button>
-            <Button type="submit" loading={saveMutation.isPending} disabled={!canWrite}>
-              {editingPurchaseOrderId ? "Save draft" : "Create draft"}
+            <Button
+              type="submit"
+              loading={saveMutation.isPending}
+              disabled={
+                (!canWrite && !canReplayCreateAttempt)
+                || Boolean(createAttempt?.keyConflict && !createAttempt.canEditAfterRejection)
+              }
+            >
+              {editingPurchaseOrderId
+                ? "Save draft"
+                : createAttempt?.canEditAfterRejection
+                  ? "Correct and retry"
+                  : createAttempt
+                    ? "Retry create"
+                  : "Create draft"}
             </Button>
           </div>
         </form>
@@ -960,6 +1257,28 @@ export function PurchaseOrdersPage() {
         }}
         onConfirm={() => {
           if (confirmAction && !actionMutation.isPending) actionMutation.mutate(confirmAction);
+        }}
+      />
+
+      <ConfirmationDialog
+        open={confirmAbandonCreate}
+        title="Abandon this create attempt?"
+        message="This forgets the saved key and payload. If the original request succeeded, creating another order may result in a duplicate."
+        confirmLabel="Abandon attempt"
+        onCancel={() => setConfirmAbandonCreate(false)}
+        onConfirm={() => {
+          if (activeOrganizationId && createAttempt) {
+            setCreateAttempts((current) => {
+              if (current[activeOrganizationId]?.idempotencyKey !== createAttempt.idempotencyKey) {
+                return current;
+              }
+              const next = { ...current };
+              delete next[activeOrganizationId];
+              return next;
+            });
+          }
+          setDraftForm(newDraftForm());
+          setConfirmAbandonCreate(false);
         }}
       />
 

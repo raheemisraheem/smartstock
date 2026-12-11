@@ -10,10 +10,22 @@ export async function fetchPurchaseOrder(purchaseOrderId) {
   return data.purchaseOrder;
 }
 
-export async function savePurchaseOrder(purchaseOrderId, payload) {
+export async function savePurchaseOrder(
+  purchaseOrderId,
+  payload,
+  idempotencyKey,
+  sessionLifecycleEpoch
+) {
+  const requestConfig = {
+    _requiredSessionLifecycleEpoch: sessionLifecycleEpoch,
+  };
   const { data } = purchaseOrderId
-    ? await api.patch(`/purchase-orders/${purchaseOrderId}`, payload)
-    : await api.post("/purchase-orders", payload);
+    ? await api.patch(`/purchase-orders/${purchaseOrderId}`, payload, requestConfig)
+    : await api.post(
+      "/purchase-orders",
+      { ...payload, idempotencyKey },
+      requestConfig
+    );
   return data.purchaseOrder;
 }
 

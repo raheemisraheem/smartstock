@@ -43,6 +43,7 @@ export function AuthProvider({ children }) {
     isSwitchingOrganization: false,
   });
   const [purchaseOrderReceiptAttempts, setPurchaseOrderReceiptAttempts] = useState({});
+  const [purchaseOrderCreateAttempts, setPurchaseOrderCreateAttempts] = useState({});
 
   const applyProfile = useCallback((profile, lifecycleEpoch = getSessionLifecycleEpoch()) => {
     assertSessionLifecycle(lifecycleEpoch);
@@ -77,6 +78,7 @@ export function AuthProvider({ children }) {
     endTenantTransition();
     setAccessToken(null);
     setPurchaseOrderReceiptAttempts({});
+    setPurchaseOrderCreateAttempts({});
     window.dispatchEvent(new Event("smartstock:clear-query-cache"));
     setSession({
       status: "unauthenticated",
@@ -325,6 +327,8 @@ export function AuthProvider({ children }) {
       reloadProfile: loadProfile,
       purchaseOrderReceiptAttempts,
       setPurchaseOrderReceiptAttempts,
+      purchaseOrderCreateAttempts,
+      setPurchaseOrderCreateAttempts,
     }),
     [
       session,
@@ -334,6 +338,7 @@ export function AuthProvider({ children }) {
       logout,
       loadProfile,
       purchaseOrderReceiptAttempts,
+      purchaseOrderCreateAttempts,
     ]
   );
 

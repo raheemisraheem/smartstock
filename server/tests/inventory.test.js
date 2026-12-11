@@ -175,10 +175,11 @@ function purchaseOrderInput(supplierId, locationId, productId, overrides = {}) {
 }
 
 function postPurchaseOrder(token, input) {
+  const { idempotencyKey = randomUUID(), ...payload } = input;
   return request(app)
     .post("/api/purchase-orders")
     .set(authorized(token))
-    .send(input);
+    .send({ ...payload, idempotencyKey });
 }
 
 function receivePurchaseOrder(token, purchaseOrderId, input) {
@@ -1874,6 +1875,181 @@ test("purchase order numbering is atomic per organization and totals stay safe p
     await Counter.findOne({ orgId: owner.orgId, year }).then((counter) => counter.sequence),
     8
   );
+});
+
+test("purchase order creation replays identical requests and rejects key reuse with a changed payload", async () => {
+  const owner = await registerOwner();
+  await Organization.updateOne({ _id: owner.orgId }, { $set: { plan: "pro" } });
+  const supplier = await postSupplier(owner.token).expect(201);
+  const product = await postProduct(owner.token, { sku: "PO-IDEMPOTENT" }).expect(201);
+  const location = await Location.findOne({ orgId: owner.orgId });
+  const idempotencyKey = randomUUID();
+  const input = purchaseOrderInput(
+    supplier.body.supplier.id,
+    String(location._id),
+    product.body.product.id,
+    { idempotencyKey }
+  );
+
+  const first = await postPurchaseOrder(owner.token, input).expect(201);
+  const retry = await postPurchaseOrder(owner.token, {
+    ...input,
+    items: [{
+      unitCost: 199,
+      qtyOrdered: 3,
+      variantId: null,
+      productId: product.body.product.id,
+    }],
+  }).expect(201);
+  assert.equal(retry.body.purchaseOrder.id, first.body.purchaseOrder.id);
+  assert.equal(retry.body.purchaseOrder.poNumber, first.body.purchaseOrder.poNumber);
+  assert.equal(retry.body.purchaseOrder.idempotencyKey, undefined);
+  assert.equal(retry.body.purchaseOrder.requestHash, undefined);
+  assert.equal(await PurchaseOrder.countDocuments({ orgId: owner.orgId }), 1);
+
+  const conflict = await postPurchaseOrder(owner.token, {
+    ...input,
+    items: [{ ...input.items[0], qtyOrdered: 4 }],
+  }).expect(409);
+  assert.equal(conflict.body.error.code, "IDEMPOTENCY_KEY_REUSED");
+  assert.equal(
+    await Counter.findOne({ orgId: owner.orgId, year: new Date().getUTCFullYear() })
+      .then((counter) => counter.sequence),
+    1
+  );
+});
+
+test("concurrent purchase order create retries produce one numbered order", async () => {
+  const owner = await registerOwner();
+  await Organization.updateOne({ _id: owner.orgId }, { $set: { plan: "business" } });
+  const supplier = await postSupplier(owner.token).expect(201);
+  const product = await postProduct(owner.token, { sku: "PO-IDEMPOTENT-CONCURRENT" }).expect(201);
+  const location = await Location.findOne({ orgId: owner.orgId });
+  const input = purchaseOrderInput(
+    supplier.body.supplier.id,
+    String(location._id),
+    product.body.product.id,
+    { idempotencyKey: randomUUID() }
+  );
+
+  const responses = await Promise.all([
+    postPurchaseOrder(owner.token, input),
+    postPurchaseOrder(owner.token, input),
+  ]);
+  assert.deepEqual(responses.map((response) => response.status), [201, 201]);
+  assert.equal(
+    responses[0].body.purchaseOrder.id,
+    responses[1].body.purchaseOrder.id
+  );
+  assert.equal(await PurchaseOrder.countDocuments({ orgId: owner.orgId }), 1);
+  assert.equal(
+    await Counter.findOne({ orgId: owner.orgId, year: new Date().getUTCFullYear() })
+      .then((counter) => counter.sequence),
+    1
+  );
+});
+
+test("purchase order create idempotency is tenant-scoped and preserves role and plan restrictions", async () => {
+  const owner = await registerOwner();
+  const supplier = await postSupplier(owner.token).expect(201);
+  const product = await postProduct(owner.token, { sku: "PO-IDEMPOTENT-TENANT-A" }).expect(201);
+  const location = await Location.findOne({ orgId: owner.orgId });
+  const idempotencyKey = randomUUID();
+  const input = purchaseOrderInput(
+    supplier.body.supplier.id,
+    String(location._id),
+    product.body.product.id,
+    { idempotencyKey }
+  );
+
+  await request(app)
+    .post("/api/purchase-orders")
+    .set(authorized(owner.token))
+    .send({
+      supplierId: input.supplierId,
+      locationId: input.locationId,
+      items: input.items,
+    })
+    .expect(400);
+
+  await postPurchaseOrder(owner.token, input).expect(403);
+  assert.equal(await PurchaseOrder.countDocuments({ orgId: owner.orgId }), 0);
+
+  await Organization.updateOne({ _id: owner.orgId }, { $set: { plan: "pro" } });
+  const created = await postPurchaseOrder(owner.token, input).expect(201);
+  await Organization.updateOne({ _id: owner.orgId }, { $set: { plan: "free" } });
+  const replayAfterDowngrade = await postPurchaseOrder(owner.token, input).expect(201);
+  assert.equal(
+    replayAfterDowngrade.body.purchaseOrder.id,
+    created.body.purchaseOrder.id
+  );
+  await postPurchaseOrder(owner.token, {
+    ...input,
+    idempotencyKey: randomUUID(),
+  }).expect(403);
+  await Organization.updateOne({ _id: owner.orgId }, { $set: { plan: "pro" } });
+  const staff = await createStaffMember(owner);
+  await postPurchaseOrder(staff.token, {
+    ...input,
+    idempotencyKey: randomUUID(),
+  }).expect(403);
+  assert.equal(await PurchaseOrder.countDocuments({ orgId: owner.orgId }), 1);
+
+  const otherTenant = await createOtherOrganization(owner);
+  await Organization.updateOne({ _id: otherTenant.id }, { $set: { plan: "pro" } });
+  const otherSupplier = await postSupplier(otherTenant.token).expect(201);
+  const otherProduct = await postProduct(otherTenant.token, {
+    sku: "PO-IDEMPOTENT-TENANT-B",
+  }).expect(201);
+  const otherLocation = await Location.findOne({ orgId: otherTenant.id });
+  const otherInput = purchaseOrderInput(
+    otherSupplier.body.supplier.id,
+    String(otherLocation._id),
+    otherProduct.body.product.id,
+    { idempotencyKey }
+  );
+  const otherCreated = await postPurchaseOrder(otherTenant.token, otherInput).expect(201);
+  assert.notEqual(otherCreated.body.purchaseOrder.id, created.body.purchaseOrder.id);
+  assert.equal(
+    (await postPurchaseOrder(otherTenant.token, otherInput).expect(201))
+      .body.purchaseOrder.id,
+    otherCreated.body.purchaseOrder.id
+  );
+  assert.equal(await PurchaseOrder.countDocuments({ orgId: owner.orgId }), 1);
+  assert.equal(await PurchaseOrder.countDocuments({ orgId: otherTenant.id }), 1);
+});
+
+test("purchase order creation idempotency index remains compatible with legacy orders", async () => {
+  const owner = await registerOwner();
+  await Organization.updateOne({ _id: owner.orgId }, { $set: { plan: "pro" } });
+  const supplier = await postSupplier(owner.token).expect(201);
+  const product = await postProduct(owner.token, { sku: "PO-LEGACY-IDEMPOTENCY" }).expect(201);
+  const location = await Location.findOne({ orgId: owner.orgId });
+  const year = new Date().getUTCFullYear();
+
+  const legacy = await PurchaseOrder.create({
+    orgId: owner.orgId,
+    poNumber: `PO-${year}-0001`,
+    supplierId: supplier.body.supplier.id,
+    locationId: location._id,
+    status: "draft",
+    items: [{ productId: product.body.product.id, qtyOrdered: 3, qtyReceived: 0, unitCost: 199 }],
+    totalCost: 597,
+  });
+  await Counter.create({ orgId: owner.orgId, year, sequence: 1 });
+  assert.equal(legacy.idempotencyKey, undefined);
+
+  const created = await postPurchaseOrder(
+    owner.token,
+    purchaseOrderInput(
+      supplier.body.supplier.id,
+      String(location._id),
+      product.body.product.id,
+      { idempotencyKey: randomUUID() }
+    )
+  ).expect(201);
+  assert.equal(created.body.purchaseOrder.poNumber, `PO-${year}-0002`);
+  assert.equal(await PurchaseOrder.countDocuments({ orgId: owner.orgId }), 2);
 });
 
 test("open purchase orders protect referenced suppliers, products, variants and locations", async () => {

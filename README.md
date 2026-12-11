@@ -138,7 +138,10 @@ Business. Owners/managers can create and edit drafts, send drafts, receive sent
 orders, and cancel draft or sent orders before any receiving; staff can read orders
 but cannot see unit costs or totals. Numbers use `PO-YYYY-NNNN` with a UTC calendar
 year and an atomic per-organization sequence. Totals are calculated by the API in
-integer paise. Receipt requests carry stable PO item IDs, positive safe integer
+integer paise. Create requests require a tenant-scoped UUID idempotency key; the
+canonical payload hash, order, and number sequence commit atomically, and retries
+return the original order without consuming another number. The partial unique
+index leaves legacy keyless orders valid. Receipt requests carry stable PO item IDs, positive safe integer
 quantities, and an idempotency key. PO quantities, receipt records, stock levels,
 and immutable stock logs are updated atomically; retries with the same key and
 payload do not repeat stock changes. Partially received orders cannot be cancelled
